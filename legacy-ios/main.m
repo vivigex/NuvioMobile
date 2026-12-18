@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#import <UIKit/UIKit.h>
+#import <AVKit/AVKit.h>
+#import <AVFoundation/AVFoundation.h>
+
+static NSString *Text(id object) {
+    return [object isKindOfClass:NSString.class] ? object : @"";
+}
+
+static NSArray *List(id object) {
+    return [object isKindOfClass:NSArray.class] ? object : @[];
+}
+
+static NSURL *HTTPS(NSString *value) {
+    if (!value.length) return nil;
+    NSURLComponents *parts = [NSURLComponents componentsWithString:value];
+    if (![parts.scheme.lowercaseString isEqualToString:@"https"] || !parts.host.length ||
+        parts.user || parts.password) return nil;
+    return parts.URL;
+}
+
+static NSURL *Resource(NSURL *manifest, NSString *kind, NSString *identifier) {
+    NSURLComponents *parts = [NSURLComponents componentsWithURL:manifest resolvingAgainstBaseURL:NO];
+    NSMutableCharacterSet *allowed = [NSCharacterSet.URLPathAllowedCharacterSet mutableCopy];
+    [allowed removeCharactersInString:@"/%;?#"];
+    NSString *encoded = [identifier stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+    if (!encoded.length || [identifier isEqualToString:@"."] || [identifier isEqualToString:@".."]) return nil;
+    NSString *base = parts.percentEncodedPath.stringByDeletingLastPathComponent;
+    if ([base isEqualToString:@"/"]) base = @"";
+    parts.percentEncodedPath = [NSString stringWithFormat:@"%@/%@/movie/%@.json", base, kind, encoded];
+    parts.fragment = nil;
+    return parts.URL;
+}
+
+typedef void (^JSONResult)(NSDictionary *json);
+
+static void GetJSON(NSURL *url, JSONResult completion) {
+    if (!url) {
+        completion(nil);
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 15;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [[NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+            id json = nil;
+            if (!error && http.statusCode >= 200 && http.statusCode < 300 && data.length &&
+                HTTPS(http.URL.absoluteString)) {
+                json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion([json isKindOfClass:NSDictionary.class] ? json : nil);
+            });
+    }] resume];
+}
+
+static BOOL MatchesPrefixes(id prefixes, NSString *identifier) {
+    NSArray *values = List(prefixes);
+    if (!values.count) return YES;
+    for (id prefix in values) {
+        if (Text(prefix).length && [identifier hasPrefix:prefix]) return YES;
+    }
+    return NO;
+}
+
+static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
+    for (id resource in List(manifest[@"resources"])) {
+        if ([Text(resource) isEqualToString:@"stream"] &&
+            [List(manifest[@"types"]) containsObject:@"movie"] &&
+            MatchesPrefixes(manifest[@"idPrefixes"], identifier)) return YES;
+        if (![resource isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *rule = resource;
+        if ([Text(rule[@"name"]) isEqualToString:@"stream"] &&
+            [List(rule[@"types"] ?: manifest[@"types"]) containsObject:@"movie"] &&
+            MatchesPrefixes(rule[@"idPrefixes"] ?: manifest[@"idPrefixes"], identifier)) return YES;
+    }
+    return NO;
+}
+
+@interface Screen : UITableViewController
+@property (copy) NSString *mode;
+@property (copy) NSArray<NSDictionary *> *rows;
+@property (copy) NSArray<NSDictionary *> *addons;
+@property (copy) NSString *status;
+@end
+
+@implementation Screen
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.tableView.rowHeight = 62;
+    if ([self.mode isEqualToString:@"home"]) {
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addAddon)];
+        [self reloadHome];
+    }
+}
+
+- (void)updateRows:(NSArray<NSDictionary *> *)rows status:(NSString *)status {
+    self.rows = rows;
+    self.status = status;
+    [self.tableView reloadData];
+}
+
+- (void)reloadHome {
+    NSMutableArray *rows = [NSMutableArray arrayWithObject:@{@"name": @"Ouvrir une vidéo HTTPS",
+        @"detail": @"Lien direct MP4 ou HLS", @"action": @"video"}];
+    for (NSDictionary *addon in self.addons) {
+        for (id entry in List(addon[@"manifest"][@"catalogs"])) {
+            if (![entry isKindOfClass:NSDictionary.class] ||
+                ![Text(entry[@"type"]) isEqualToString:@"movie"] || !Text(entry[@"id"]).length) continue;
+            BOOL requiresInput = NO;
+            for (id extra in List(entry[@"extra"])) {
+                if ([extra isKindOfClass:NSDictionary.class] &&
+                    [extra[@"isRequired"] respondsToSelector:@selector(boolValue)] &&
+                    [extra[@"isRequired"] boolValue]) requiresInput = YES;
+            }
+            if (requiresInput || List(entry[@"extraRequired"]).count) continue;
+            NSString *name = Text(entry[@"name"]);
+            [rows addObject:@{@"name": name.length ? name : entry[@"id"], @"detail": addon[@"name"],
+                @"action": @"catalog", @"id": entry[@"id"], @"manifestURL": addon[@"url"]}];
+        }
+    }
+    for (NSDictionary *addon in self.addons) {
+        [rows addObject:@{@"name": addon[@"name"], @"detail": @"Extension installée",
+            @"action": @"addon", @"manifestURL": addon[@"url"]}];
+    }
+    [self updateRows:rows status:self.addons.count ? @"" : @"Appuie sur + pour ajouter une extension."];
+}
+
+- (void)notice:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Nuvio Legacy"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)askURL:(NSString *)title placeholder:(NSString *)placeholder submit:(void (^)(NSURL *))submit {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+        message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = placeholder;
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    __weak Screen *weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Ouvrir" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            NSString *input = [weakAlert.textFields.firstObject.text
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            NSURL *url = HTTPS(input ?: @"");
+            // Wait for the text prompt to dismiss before presenting another controller.
+            id<UIViewControllerTransitionCoordinator> transition = weakAlert.transitionCoordinator;
+            void (^finish)(void) = ^{
+                if (url) submit(url);
+                else [weakSelf notice:@"Entre une adresse HTTPS valide."];
+            };
+            if (![transition animateAlongsideTransition:nil completion:
+                ^(id<UIViewControllerTransitionCoordinatorContext> context) { finish(); }]) {
+                dispatch_async(dispatch_get_main_queue(), finish);
+            }
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)saveAddons {
+    NSMutableArray *saved = [NSMutableArray arrayWithCapacity:self.addons.count];
+    for (NSDictionary *addon in self.addons) {
+        [saved addObject:@{@"url": addon[@"url"], @"name": addon[@"name"], @"data": addon[@"data"]}];
+    }
+    [NSUserDefaults.standardUserDefaults setObject:saved forKey:@"NuvioLegacyAddons"];
+    [self reloadHome];
+}
+
+- (void)addAddon {
+    [self askURL:@"Ajouter une extension Stremio" placeholder:@"https://…/manifest.json" submit:^(NSURL *url) {
+        if (![url.lastPathComponent isEqualToString:@"manifest.json"]) {
+            [self notice:@"L’adresse de l’extension doit se terminer par /manifest.json."];
+            return;
+        }
+        self.navigationItem.rightBarButtonItem.enabled = NO;
+        GetJSON(url, ^(NSDictionary *manifest) {
+            self.navigationItem.rightBarButtonItem.enabled = YES;
+            if (!Text(manifest[@"id"]).length || !Text(manifest[@"name"]).length) {
+                [self notice:@"Impossible de lire le manifeste de l’extension."];
+                return;
+            }
+            // Keep the manifest fields used to browse catalogs and find streams.
+            NSMutableDictionary *definition = [NSMutableDictionary dictionary];
+            for (NSString *key in @[@"catalogs", @"resources", @"types", @"idPrefixes"]) {
+                NSArray *array = List(manifest[key]);
+                definition[key] = array;
+            }
+            NSData *data = [NSJSONSerialization dataWithJSONObject:definition options:0 error:NULL];
+            if (!data) {
+                [self notice:@"Le manifeste de l’extension est invalide."];
+                return;
+            }
+            NSMutableArray *addons = [self.addons mutableCopy];
+            for (NSDictionary *addon in self.addons) {
+                if ([addon[@"url"] isEqual:url.absoluteString]) [addons removeObject:addon];
+            }
+            [addons addObject:@{@"url": url.absoluteString, @"name": manifest[@"name"],
+                @"data": data, @"manifest": definition}];
+            self.addons = addons;
+            [self saveAddons];
+        });
+    }];
+}
+
+- (void)play:(NSURL *)url {
+    if (!url) return;
+    [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:NULL];
+    AVPlayerViewController *controller = [AVPlayerViewController new];
+    controller.player = [AVPlayer playerWithURL:url];
+    controller.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:controller animated:YES completion:^{ [controller.player play]; }];
+}
+
+- (Screen *)openScreen:(NSString *)title mode:(NSString *)mode {
+    Screen *screen = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    screen.title = title;
+    screen.mode = mode;
+    screen.addons = self.addons;
+    screen.status = @"Chargement…";
+    [self.navigationController pushViewController:screen animated:YES];
+    return screen;
+}
+
+- (void)openCatalog:(NSDictionary *)row {
+    Screen *screen = [self openScreen:row[@"name"] mode:@"catalog"];
+    GetJSON(Resource(HTTPS(row[@"manifestURL"]), @"catalog", row[@"id"]), ^(NSDictionary *json) {
+        NSMutableArray *rows = [NSMutableArray array];
+        for (id film in List(json[@"metas"])) {
+            if (![film isKindOfClass:NSDictionary.class] ||
+                !Text(film[@"id"]).length || !Text(film[@"name"]).length) continue;
+            [rows addObject:@{@"name": film[@"name"], @"id": film[@"id"], @"action": @"streams"}];
+        }
+        [screen updateRows:rows status:json ? @"Aucun film dans ce catalogue." :
+            @"Impossible de charger le catalogue."];
+    });
+}
+
+- (void)openStreams:(NSDictionary *)row {
+    Screen *screen = [self openScreen:row[@"name"] mode:@"streams"];
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableArray *rows = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    __block NSUInteger failures = 0;
+    for (NSDictionary *addon in self.addons) {
+        if (!ProvidesStreams(addon[@"manifest"], row[@"id"])) continue;
+        dispatch_group_enter(group);
+        GetJSON(Resource(HTTPS(addon[@"url"]), @"stream", row[@"id"]), ^(NSDictionary *json) {
+            if (!json) failures++;
+            for (id stream in List(json[@"streams"])) {
+                if (![stream isKindOfClass:NSDictionary.class]) continue;
+                NSURL *url = HTTPS(Text(stream[@"url"]));
+                NSDictionary *hints = [stream[@"behaviorHints"] isKindOfClass:NSDictionary.class]
+                    ? stream[@"behaviorHints"] : @{};
+                if (!url || hints[@"proxyHeaders"] || [seen containsObject:url.absoluteString]) continue;
+                [seen addObject:url.absoluteString];
+                NSString *name = Text(stream[@"name"]);
+                NSString *detail = Text(stream[@"description"] ?: stream[@"title"]);
+                [rows addObject:@{@"name": name.length ? name : addon[@"name"],
+                    @"detail": detail, @"url": url.absoluteString, @"action": @"play"}];
+            }
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        [screen updateRows:rows status:failures ? @"Aucun lien direct trouvé. Certaines extensions sont injoignables." :
+            @"Aucun lien direct HTTPS fourni pour ce film."];
+    });
+}
+
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    return self.rows.count + (self.status.length && (!self.rows.count ||
+        [self.mode isEqualToString:@"home"]) ? 1 : 0);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)index {
+    UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"row"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"row"];
+    NSDictionary *row = index.row < self.rows.count ? self.rows[index.row] : nil;
+    cell.textLabel.text = row ? row[@"name"] : self.status;
+    cell.textLabel.numberOfLines = 2;
+    cell.detailTextLabel.text = row[@"detail"];
+    cell.accessoryType = row ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    cell.selectionStyle = row ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index {
+    [table deselectRowAtIndexPath:index animated:YES];
+    if (index.row >= self.rows.count) return;
+    NSDictionary *row = self.rows[index.row];
+    NSString *action = row[@"action"];
+    if ([action isEqualToString:@"video"]) {
+        [self askURL:row[@"name"] placeholder:@"https://…" submit:^(NSURL *url) { [self play:url]; }];
+    } else if ([action isEqualToString:@"catalog"]) {
+        [self openCatalog:row];
+    } else if ([action isEqualToString:@"streams"]) {
+        [self openStreams:row];
+    } else if ([action isEqualToString:@"play"]) {
+        [self play:HTTPS(row[@"url"])];
+    } else if ([action isEqualToString:@"addon"]) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:row[@"name"]
+            message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Retirer" style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *item) {
+                NSMutableArray *addons = [self.addons mutableCopy];
+                for (NSDictionary *addon in self.addons) {
+                    if ([addon[@"url"] isEqual:row[@"manifestURL"]]) [addons removeObject:addon];
+                }
+                self.addons = addons;
+                [self saveAddons];
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+}
+@end
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (strong, nonatomic) UIWindow *window;
+@end
+
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+    Screen *home = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    home.title = @"Nuvio Legacy";
+    home.mode = @"home";
+    NSMutableArray *addons = [NSMutableArray array];
+    for (NSDictionary *saved in List([NSUserDefaults.standardUserDefaults objectForKey:@"NuvioLegacyAddons"])) {
+        if (![saved isKindOfClass:NSDictionary.class] ||
+            !HTTPS(Text(saved[@"url"])) || !Text(saved[@"name"]).length ||
+            ![saved[@"data"] isKindOfClass:NSData.class]) continue;
+        id manifest = [NSJSONSerialization JSONObjectWithData:saved[@"data"] options:0 error:NULL];
+        if (![manifest isKindOfClass:NSDictionary.class]) continue;
+        NSMutableDictionary *addon = [saved mutableCopy];
+        addon[@"manifest"] = manifest;
+        [addons addObject:addon];
+    }
+    home.addons = addons;
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:home];
+    navigation.navigationBar.prefersLargeTitles = YES;
+    self.window.rootViewController = navigation;
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class));
+    }
+}

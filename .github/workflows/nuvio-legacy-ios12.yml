@@ -1,0 +1,26 @@
+name: Nuvio Legacy iOS 12
+on:
+  push:
+    branches: [ios12-native]
+    paths:
+      - 'legacy-ios/**'
+      - '.github/workflows/nuvio-legacy-ios12.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: bash legacy-ios/build.sh "$RUNNER_TEMP/nuvio-legacy"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: NuvioLegacy-ios12
+          path: ${{ runner.temp }}/nuvio-legacy/*
+          if-no-files-found: error
