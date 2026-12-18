@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <AVKit/AVKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
 
 static NSString *Text(id object) {
     return [object isKindOfClass:NSString.class] ? object : @"";
@@ -19,7 +20,7 @@ static NSURL *HTTPS(NSString *value) {
     return parts.URL;
 }
 
-static NSURL *Resource(NSURL *manifest, NSString *kind, NSString *identifier) {
+static NSURL *Resource(NSURL *manifest, NSString *kind, NSString *type, NSString *identifier) {
     NSURLComponents *parts = [NSURLComponents componentsWithURL:manifest resolvingAgainstBaseURL:NO];
     NSMutableCharacterSet *allowed = [NSCharacterSet.URLPathAllowedCharacterSet mutableCopy];
     [allowed removeCharactersInString:@"/%;?#"];
@@ -27,7 +28,7 @@ static NSURL *Resource(NSURL *manifest, NSString *kind, NSString *identifier) {
     if (!encoded.length || [identifier isEqualToString:@"."] || [identifier isEqualToString:@".."]) return nil;
     NSString *base = parts.percentEncodedPath.stringByDeletingLastPathComponent;
     if ([base isEqualToString:@"/"]) base = @"";
-    parts.percentEncodedPath = [NSString stringWithFormat:@"%@/%@/movie/%@.json", base, kind, encoded];
+    parts.percentEncodedPath = [NSString stringWithFormat:@"%@/%@/%@/%@.json", base, kind, type, encoded];
     parts.fragment = nil;
     return parts.URL;
 }
@@ -65,21 +66,54 @@ static BOOL MatchesPrefixes(id prefixes, NSString *identifier) {
     return NO;
 }
 
-static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
+static BOOL ProvidesStreams(NSDictionary *manifest, NSString *type, NSString *identifier) {
     for (id resource in List(manifest[@"resources"])) {
         if ([Text(resource) isEqualToString:@"stream"] &&
-            [List(manifest[@"types"]) containsObject:@"movie"] &&
+            [List(manifest[@"types"]) containsObject:type] &&
             MatchesPrefixes(manifest[@"idPrefixes"], identifier)) return YES;
         if (![resource isKindOfClass:NSDictionary.class]) continue;
         NSDictionary *rule = resource;
         if ([Text(rule[@"name"]) isEqualToString:@"stream"] &&
-            [List(rule[@"types"] ?: manifest[@"types"]) containsObject:@"movie"] &&
+            [List(rule[@"types"] ?: manifest[@"types"]) containsObject:type] &&
             MatchesPrefixes(rule[@"idPrefixes"] ?: manifest[@"idPrefixes"], identifier)) return YES;
     }
     return NO;
 }
 
+static NSString *const ProgressKey = @"NuvioLocalProgress";
+#import "Account.inc"
+
+@interface ResumePlayer : NSObject
+@property (strong) AVPlayer *player;
+@property (copy) NSDictionary *media;
+@property (copy) NSString *videoID;
+@property (strong) id observer;
+@end
+@implementation ResumePlayer
+- (void)savePosition {
+    if (!self.media || !self.videoID.length) return;
+    double seconds = CMTimeGetSeconds(self.player.currentTime);
+    if (!isfinite(seconds) || seconds < 3) return;
+    double duration = CMTimeGetSeconds(self.player.currentItem.duration);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *progress = [[defaults dictionaryForKey:ProgressKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (isfinite(duration) && duration > 0 && seconds >= duration - 2) {
+        [progress removeObjectForKey:self.videoID];
+    } else {
+        progress[self.videoID] = @{@"media":self.media, @"seconds":@(seconds), @"date":NSDate.date};
+    }
+    [defaults setObject:progress forKey:ProgressKey];
+}
+- (void)dealloc {
+    if (_observer) [self.player removeTimeObserver:_observer];
+    [self savePosition];
+}
+@end
+
 @interface Screen : UITableViewController
+@property (strong) DeviceLink *deviceLink;
+@property (copy) NSDictionary *media;
+@property (copy) NSString *videoID;
 @property (copy) NSString *mode;
 @property (copy) NSArray<NSDictionary *> *rows;
 @property (copy) NSArray<NSDictionary *> *addons;
@@ -90,6 +124,8 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.tableView.backgroundColor = UIColor.blackColor;
+    self.tableView.tableFooterView = [UIView new];
     self.tableView.rowHeight = 62;
     if ([self.mode isEqualToString:@"home"]) {
         self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
@@ -107,6 +143,8 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
 - (void)reloadHome {
     NSMutableArray *rows = [NSMutableArray arrayWithObject:@{@"name": @"Ouvrir une vidéo HTTPS",
         @"detail": @"Lien direct MP4 ou HLS", @"action": @"video"}];
+    [rows insertObject:@{@"name":@"Compte Nuvio", @"detail": AccountConnected() ? @"Appareil associé" : @"Associer cet iPad",
+                         @"action":@"account"} atIndex:0];
     for (NSDictionary *addon in self.addons) {
         for (id entry in List(addon[@"manifest"][@"catalogs"])) {
             if (![entry isKindOfClass:NSDictionary.class] ||
@@ -218,6 +256,20 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:NULL];
     AVPlayerViewController *controller = [AVPlayerViewController new];
     controller.player = [AVPlayer playerWithURL:url];
+    if (self.videoID && self.media) {
+        ResumePlayer *tracker = [ResumePlayer new];
+        tracker.media = self.media;
+        tracker.videoID = self.videoID;
+        tracker.player = controller.player;
+        static char trackerKey;
+        objc_setAssociatedObject(controller, &trackerKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
+        double seconds = [progress[self.videoID][@"seconds"] doubleValue];
+        if (seconds > 0) [controller.player seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
+        __weak ResumePlayer *weakPlayer = tracker;
+        tracker.observer = [controller.player addPeriodicTimeObserverForInterval:CMTimeMake(10, 1)
+            queue:dispatch_get_main_queue() usingBlock:^(CMTime time) { [weakPlayer savePosition]; }];
+    }
     controller.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:controller animated:YES completion:^{ [controller.player play]; }];
 }
@@ -234,7 +286,7 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
 
 - (void)openCatalog:(NSDictionary *)row {
     Screen *screen = [self openScreen:row[@"name"] mode:@"catalog"];
-    GetJSON(Resource(HTTPS(row[@"manifestURL"]), @"catalog", row[@"id"]), ^(NSDictionary *json) {
+    GetJSON(Resource(HTTPS(row[@"manifestURL"]), @"catalog", @"movie", row[@"id"]), ^(NSDictionary *json) {
         NSMutableArray *rows = [NSMutableArray array];
         for (id film in List(json[@"metas"])) {
             if (![film isKindOfClass:NSDictionary.class] ||
@@ -248,14 +300,16 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
 
 - (void)openStreams:(NSDictionary *)row {
     Screen *screen = [self openScreen:row[@"name"] mode:@"streams"];
+    screen.media = self.media;
+    screen.videoID = row[@"id"];
     dispatch_group_t group = dispatch_group_create();
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
     __block NSUInteger failures = 0;
     for (NSDictionary *addon in self.addons) {
-        if (!ProvidesStreams(addon[@"manifest"], row[@"id"])) continue;
+        if (!ProvidesStreams(addon[@"manifest"], row[@"type"] ?: @"movie", row[@"id"])) continue;
         dispatch_group_enter(group);
-        GetJSON(Resource(HTTPS(addon[@"url"]), @"stream", row[@"id"]), ^(NSDictionary *json) {
+        GetJSON(Resource(HTTPS(addon[@"url"]), @"stream", row[@"type"] ?: @"movie", row[@"id"]), ^(NSDictionary *json) {
             if (!json) failures++;
             for (id stream in List(json[@"streams"])) {
                 if (![stream isKindOfClass:NSDictionary.class]) continue;
@@ -287,10 +341,13 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
     UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"row"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"row"];
     NSDictionary *row = index.row < self.rows.count ? self.rows[index.row] : nil;
+    cell.backgroundColor = UIColor.blackColor;
+    cell.textLabel.textColor = UIColor.whiteColor;
+    cell.detailTextLabel.textColor = UIColor.lightGrayColor;
     cell.textLabel.text = row ? row[@"name"] : self.status;
-    cell.textLabel.numberOfLines = 2;
+    cell.textLabel.numberOfLines = row[@"action"] ? 2 : 0;
     cell.detailTextLabel.text = row[@"detail"];
-    cell.accessoryType = row ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    cell.accessoryType = row[@"action"] ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
     cell.selectionStyle = row ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
     return cell;
 }
@@ -300,7 +357,37 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
     if (index.row >= self.rows.count) return;
     NSDictionary *row = self.rows[index.row];
     NSString *action = row[@"action"];
-    if ([action isEqualToString:@"video"]) {
+    if ([action isEqualToString:@"account"]) {
+        if (AccountConnected()) {
+            UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Compte Nuvio"
+                message:@"Cet iPad est associé à ton compte." preferredStyle:UIAlertControllerStyleAlert];
+            [sheet addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
+            [sheet addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+                if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) == errSecSuccess) [self reloadHome];
+            }]];
+            [self presentViewController:sheet animated:YES completion:nil];
+        } else if (!Text([NSBundle.mainBundle objectForInfoDictionaryKey:@"NuvioPublishableKey"]).length) {
+            [self notice:@"La connexion au service officiel nécessite sa clé publique dans cette compilation."];
+        } else {
+            self.deviceLink.cancelled = YES;
+            self.deviceLink = [DeviceLink new];
+            self.deviceLink.screen = self;
+            __weak Screen *weakSelf = self;
+            self.deviceLink.finished = ^(NSString *message) { [weakSelf reloadHome]; [weakSelf notice:message]; };
+            [self.deviceLink start];
+        }
+    } else if ([action isEqualToString:@"bookmark"]) {
+        NSDictionary *item = row[@"item"];
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSMutableArray *items = [List([defaults objectForKey:@"NuvioSavedTitles"]) mutableCopy];
+        NSUInteger found = [items indexOfObjectPassingTest:^BOOL(NSDictionary *saved, NSUInteger idx, BOOL *stop) {
+            return [saved[@"id"] isEqual:item[@"id"]] && [saved[@"type"] isEqual:item[@"type"]];
+        }];
+        if (found == NSNotFound) [items insertObject:item atIndex:0];
+        else [items removeObjectAtIndex:found];
+        [defaults setObject:items forKey:@"NuvioSavedTitles"];
+        [self notice:found == NSNotFound ? @"Titre enregistré sur cet iPad." : @"Titre retiré de cet iPad."];
+    } else if ([action isEqualToString:@"video"]) {
         [self askURL:row[@"name"] placeholder:@"https://…" submit:^(NSURL *url) { [self play:url]; }];
     } else if ([action isEqualToString:@"catalog"]) {
         [self openCatalog:row];
@@ -326,6 +413,8 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
 }
 @end
 
+#import "Browse.inc"
+
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
 @property (strong, nonatomic) UIWindow *window;
 @end
@@ -333,7 +422,7 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
 @implementation AppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     Screen *home = [[Screen alloc] initWithStyle:UITableViewStylePlain];
-    home.title = @"Nuvio Legacy";
+    home.title = @"Paramètres";
     home.mode = @"home";
     NSMutableArray *addons = [NSMutableArray array];
     for (NSDictionary *saved in List([NSUserDefaults.standardUserDefaults objectForKey:@"NuvioLegacyAddons"])) {
@@ -348,9 +437,7 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *identifier) {
     }
     home.addons = addons;
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:home];
-    navigation.navigationBar.prefersLargeTitles = YES;
-    self.window.rootViewController = navigation;
+    self.window.rootViewController = MakeNavigation(home);
     [self.window makeKeyAndVisible];
     return YES;
 }

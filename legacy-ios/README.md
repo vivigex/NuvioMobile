@@ -7,15 +7,17 @@ Prototype natif indépendant de l’interface Compose, destiné à l’iPad Air 
 1. Dans l’onglet **Actions** du fork, ouvrir la dernière exécution réussie de **Nuvio Legacy iOS 12** et télécharger l’artefact.
 2. Extraire `NuvioLegacy-unsigned.ipa` du ZIP. L’IPA doit être signée avant installation.
 3. Sur Windows, connecter l’iPad par USB et utiliser un outil de signature qui prend en charge iOS 12, par exemple [Sideloadly](https://sideloadly.io/faq.html). Sélectionner l’iPad et le fichier IPA dans cet outil.
-4. Dans l’app, ouvrir un lien vidéo HTTPS direct ou toucher **+** pour ajouter l’adresse `manifest.json` HTTPS d’une extension Stremio. Pour un premier essai, utiliser un flux HLS ou un MP4 H.264/AAC que l’on peut déjà ouvrir dans Safari.
+4. Depuis **Paramètres**, ouvrir un lien vidéo HTTPS direct ou toucher **+** pour ajouter l’adresse `manifest.json` HTTPS d’une extension Stremio. Depuis **Accueil** ou **Rechercher**, toucher une affiche puis choisir les sources du film ou de l’épisode.
 
 ## Fonctionnalités
 
 - Catalogues de films fournis par les extensions ajoutées et lecture de leurs liens HTTPS directs.
 - Ouverture manuelle de liens HTTPS MP4 ou HLS. Les formats et codecs dépendent d’AVPlayer et de l’iPad.
-- Les adresses d’extensions sont enregistrées localement. L’app ne fournit aucune vidéo ni extension préinstallée.
+- Accueil et recherche de films et séries via Cinemeta, favoris sur l’iPad et reprise locale des titres ouverts depuis une fiche.
+- L’association d’appareil et la lecture de la bibliothèque Nuvio utilisent la variable de compilation facultative `NUVIO_PUBLISHABLE_KEY` (clé cliente publique du serveur officiel). Dans GitHub Actions, le workflow lit la variable de dépôt portant ce nom. Les jetons de session sont conservés dans le trousseau de l’iPad.
+- Les adresses d’extensions sont enregistrées localement. Cinemeta fournit des métadonnées. Les liens de lecture proviennent des extensions ajoutées.
 
-Les séries, catalogues avec paramètres obligatoires, torrents, formats nécessitant un lecteur externe, liens demandant des en-têtes HTTP personnalisés et la synchronisation du compte Nuvio sont hors du périmètre du prototype.
+La bibliothèque Trakt, la synchronisation des extensions et de la progression entre appareils restent à porter. Le lecteur accepte les sources HTTPS directes compatibles avec AVPlayer sur l’iPad.
 
 ## Compilation
 

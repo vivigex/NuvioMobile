@@ -15,10 +15,13 @@ sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" \
     -fobjc-arc -O2 -Werror=unguarded-availability -Werror=unguarded-availability-new \
     -Wl,-no_fixup_chains -framework UIKit -framework Foundation -framework AVKit \
-    -framework AVFoundation "$source_dir/main.m" -o "$app/NuvioLegacy"
+    -framework AVFoundation -framework CoreMedia -framework Security "$source_dir/main.m" -o "$app/NuvioLegacy"
 xcrun --sdk iphoneos ibtool --compile "$app/LaunchScreen.storyboardc" \
     --minimum-deployment-target 12.0 --target-device ipad "$source_dir/LaunchScreen.storyboard"
 cp "$source_dir/Info.plist" "$app/Info.plist"
+if [[ -n "${NUVIO_PUBLISHABLE_KEY:-}" ]]; then
+    plutil -insert NuvioPublishableKey -string "$NUVIO_PUBLISHABLE_KEY" "$app/Info.plist"
+fi
 plutil -lint "$app/Info.plist"
 
 test "$(xcrun lipo -archs "$app/NuvioLegacy")" = arm64

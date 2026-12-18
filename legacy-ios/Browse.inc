@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Included after Screen to reuse the existing add-on browser and native player.
+static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
+static NSString *const SavedTitles = @"NuvioSavedTitles";
+
+static UILabel *Caption(CGFloat size, BOOL bold) {
+    UILabel *label = [UILabel new];
+    label.textColor = UIColor.whiteColor;
+    label.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
+    return label;
+}
+
+@interface Artwork : UIImageView
+@property (strong) NSURLSessionDataTask *download;
+@end
+@implementation Artwork
+- (void)show:(id)value {
+    [self.download cancel];
+    self.download = nil;
+    self.image = nil;
+    self.backgroundColor = [UIColor colorWithWhite:0.1 alpha:1];
+    self.contentMode = UIViewContentModeScaleAspectFill;
+    self.clipsToBounds = YES;
+    NSURL *url = HTTPS(Text(value));
+    if (!url) return;
+    __weak Artwork *weakSelf = self;
+    self.download = [NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        UIImage *image = !error && data.length ? [UIImage imageWithData:data] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([weakSelf.download.originalRequest.URL isEqual:url]) weakSelf.image = image;
+        });
+    }];
+    [self.download resume];
+}
+- (void)dealloc { [_download cancel]; }
+@end
+
+@interface Poster : UICollectionViewCell
+@property (strong) Artwork *art;
+@property (strong) UILabel *caption;
+@end
+@implementation Poster
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _art = [Artwork new];
+        _art.layer.cornerRadius = 9;
+        _caption = Caption(15, YES);
+        [self.contentView addSubview:_art];
+        [self.contentView addSubview:_caption];
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.contentView.bounds;
+    self.art.frame = CGRectMake(0, 0, bounds.size.width, bounds.size.height - 30);
+    self.caption.frame = CGRectMake(0, bounds.size.height - 29, bounds.size.width, 28);
+}
+@end
+
+static NSArray *Titles(id entries, NSString *type) {
+    NSMutableArray *titles = [NSMutableArray array];
+    for (id entry in List(entries)) {
+        if (![entry isKindOfClass:NSDictionary.class] || !Text(entry[@"id"]).length || !Text(entry[@"name"]).length) continue;
+        NSMutableDictionary *item = [NSMutableDictionary dictionaryWithObject:type forKey:@"type"];
+        for (NSString *key in @[@"name", @"id", @"poster", @"background", @"description", @"releaseInfo"]) {
+            item[key] = Text(entry[key]);
+        }
+        [titles addObject:item];
+    }
+    return titles;
+}
+
+@interface Browse : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate, UISearchBarDelegate>
+@property (strong) Screen *settings;
+@property (strong) UIStackView *stack;
+@property (strong) UIScrollView *scroll;
+@property (strong) UISearchBar *search;
+@property (strong) NSMapTable<UICollectionView *, NSArray *> *shelves;
+@property NSUInteger generation;
+@property NSInteger page;
+@property (strong) UIView *resumeHeading;
+@property (strong) UIView *resumeShelf;
+@end
+
+@implementation Browse
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    self.shelves = [NSMapTable weakToStrongObjectsMapTable];
+    self.scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    [self.view addSubview:self.scroll];
+    self.stack = [UIStackView new];
+    self.stack.axis = UILayoutConstraintAxisVertical;
+    self.stack.spacing = 12;
+    self.stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.scroll addSubview:self.stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.stack.leadingAnchor constraintEqualToAnchor:self.scroll.contentLayoutGuide.leadingAnchor constant:20],
+        [self.stack.trailingAnchor constraintEqualToAnchor:self.scroll.contentLayoutGuide.trailingAnchor constant:-20],
+        [self.stack.topAnchor constraintEqualToAnchor:self.scroll.contentLayoutGuide.topAnchor constant:12],
+        [self.stack.bottomAnchor constraintEqualToAnchor:self.scroll.contentLayoutGuide.bottomAnchor constant:-20],
+        [self.stack.widthAnchor constraintEqualToAnchor:self.scroll.frameLayoutGuide.widthAnchor constant:-40]
+    ]];
+    if (self.page == 1) {
+        self.search = [UISearchBar new];
+        self.search.barStyle = UIBarStyleBlack;
+        self.search.placeholder = @"Rechercher des films, séries…";
+        self.search.delegate = self;
+        [self.stack addArrangedSubview:self.search];
+    }
+    if (self.page == 0) [self loadCatalogs:@""];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (self.page == 0) [self refreshProgress];
+    if (self.page == 2) {
+        self.generation++;
+        [self clearResults];
+        if (AccountConnected()) {
+            UIButton *cloud = [UIButton buttonWithType:UIButtonTypeSystem];
+            [cloud setTitle:@"Ouvrir la bibliothèque Nuvio d’un profil" forState:UIControlStateNormal];
+            [cloud addTarget:self action:@selector(chooseProfile:) forControlEvents:UIControlEventTouchUpInside];
+            [self.stack addArrangedSubview:cloud];
+        }
+        NSArray *items = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
+        if (items.count) [self shelf:@"Enregistrés sur cet iPad" items:items];
+        else [self message:@"Enregistre un titre depuis sa fiche pour le retrouver ici."];
+    }
+}
+- (void)chooseProfile:(UIButton *)button {
+    NSUInteger generation = ++self.generation;
+    button.enabled = NO;
+    ProfileRequest(@"sync_pull_profiles", @{}, ^(id result) {
+        button.enabled = YES;
+        if (generation != self.generation || !self.view.window) return;
+        UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"Choisir un profil"
+            message:List(result).count ? nil : @"Impossible de charger les profils." preferredStyle:UIAlertControllerStyleAlert];
+        for (id profile in List(result)) {
+            if (![profile isKindOfClass:NSDictionary.class] || ![profile[@"profile_index"] isKindOfClass:NSNumber.class]) continue;
+            [picker addAction:[UIAlertAction actionWithTitle:Text(profile[@"name"]) style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                if ([profile[@"pin_enabled"] isEqual:@NO]) {
+                    [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
+                    return;
+                }
+                UIAlertController *pin = [UIAlertController alertControllerWithTitle:@"Code du profil" message:nil preferredStyle:UIAlertControllerStyleAlert];
+                [pin addTextFieldWithConfigurationHandler:^(UITextField *field) {
+                    field.secureTextEntry = YES;
+                    field.keyboardType = UIKeyboardTypeNumberPad;
+                }];
+                __weak UIAlertController *weakPin = pin;
+                [pin addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+                [pin addAction:[UIAlertAction actionWithTitle:@"Valider" style:UIAlertActionStyleDefault handler:^(UIAlertAction *ok) {
+                    ProfileRequest(@"verify_profile_pin", @{@"p_profile_id":profile[@"profile_index"], @"p_pin":weakPin.textFields.firstObject.text ?: @""}, ^(id answer) {
+                        if (generation != self.generation || !self.view.window) return;
+                        id row = [answer isKindOfClass:NSDictionary.class] ? answer : List(answer).firstObject;
+                        if ([row isKindOfClass:NSDictionary.class] && [row[@"unlocked"] isEqual:@YES]) {
+                            [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
+                        } else [self message:@"Le profil est verrouillé."];
+                    });
+                }]];
+                [self presentViewController:pin animated:YES completion:nil];
+            }]];
+        }
+        [picker addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:picker animated:YES completion:nil];
+    });
+}
+- (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items generation:(NSUInteger)generation {
+    ProfileRequest(@"sync_pull_library", @{@"p_profile_id":profile[@"profile_index"], @"p_offset":@(offset), @"p_limit":@100}, ^(id result) {
+        if (generation != self.generation || !self.view.window) return;
+        if (![result isKindOfClass:NSArray.class]) { [self message:@"Bibliothèque Nuvio indisponible."]; return; }
+        for (id entry in result) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString *type = Text(entry[@"content_type"]);
+            if (![@[@"movie", @"series"] containsObject:type]) continue;
+            NSMutableDictionary *meta = [entry mutableCopy];
+            meta[@"id"] = Text(entry[@"content_id"]);
+            [items addObjectsFromArray:Titles(@[meta], type)];
+        }
+        if ([result count] == 100) {
+            [self readLibrary:profile offset:offset + 100 items:items generation:generation];
+        } else {
+            [self clearResults];
+            if (items.count) [self shelf:Text(profile[@"name"]) items:items];
+            else [self message:@"Aucun titre dans la bibliothèque Nuvio de ce profil."];
+        }
+    });
+}
+- (void)refreshProgress {
+    [self.resumeHeading removeFromSuperview];
+    [self.resumeShelf removeFromSuperview];
+    NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
+    NSArray *keys = [progress keysSortedByValueUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"date"] compare:a[@"date"]];
+    }];
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSString *key in keys) {
+        NSMutableDictionary *media = [progress[key][@"media"] mutableCopy];
+        if (!media) continue;
+        media[@"resumeID"] = key;
+        [items addObject:media];
+    }
+    if (!items.count) return;
+    NSUInteger position = [self.stack.arrangedSubviews.firstObject isKindOfClass:Artwork.class] ? 2 : 0;
+    [self shelf:@"Continuer à regarder" items:items];
+    NSArray *views = self.stack.arrangedSubviews;
+    self.resumeHeading = views[views.count - 2];
+    self.resumeShelf = views.lastObject;
+    [self.stack insertArrangedSubview:self.resumeHeading atIndex:position];
+    [self.stack insertArrangedSubview:self.resumeShelf atIndex:position + 1];
+}
+- (void)clearResults {
+    for (UIView *view in self.stack.arrangedSubviews.copy) {
+        if (view != self.search) [view removeFromSuperview];
+    }
+}
+- (void)message:(NSString *)text {
+    UILabel *label = Caption(17, NO);
+    label.numberOfLines = 0;
+    label.text = text;
+    [self.stack addArrangedSubview:label];
+}
+- (void)searchBarSearchButtonClicked:(UISearchBar *)bar {
+    [bar resignFirstResponder];
+    NSString *term = [bar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (term.length) [self loadCatalogs:term];
+}
+- (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
+    self.generation++;
+    [self clearResults];
+}
+- (void)loadCatalogs:(NSString *)term {
+    NSUInteger generation = ++self.generation;
+    [self clearResults];
+    [self message:@"Chargement…"];
+    NSString *query = [term stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
+    NSMutableDictionary *sections = [NSMutableDictionary dictionary];
+    dispatch_group_t group = dispatch_group_create();
+    __block BOOL failed = NO;
+    for (NSString *type in @[@"movie", @"series"]) {
+        NSString *suffix = term.length ? [@"/search=" stringByAppendingString:query] : @"";
+        NSURL *url = HTTPS([NSString stringWithFormat:@"%@/catalog/%@/top%@.json", CatalogHost, type, suffix]);
+        dispatch_group_enter(group);
+        GetJSON(url, ^(NSDictionary *json) {
+            if (!json) failed = YES;
+            sections[type] = Titles(json[@"metas"], type);
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (generation != self.generation) return;
+        [self clearResults];
+        if (!term.length && [sections[@"movie"] count]) [self hero:[sections[@"movie"] firstObject]];
+        for (NSString *type in @[@"movie", @"series"]) {
+            NSArray *items = sections[type];
+            if (items.count) [self shelf:[type isEqual:@"movie"] ? @"Films" : @"Séries" items:items];
+        }
+        if (failed) [self message:@"Impossible de charger un catalogue. Vérifie la connexion."];
+        else if (![sections[@"movie"] count] && ![sections[@"series"] count]) [self message:@"Aucun résultat."];
+        if (self.page == 0) [self refreshProgress];
+    });
+}
+- (void)hero:(NSDictionary *)item {
+    Artwork *art = [Artwork new];
+    [art show:Text(item[@"background"]).length ? item[@"background"] : item[@"poster"]];
+    [art.heightAnchor constraintEqualToConstant:250].active = YES;
+    [self.stack addArrangedSubview:art];
+    UIButton *details = [UIButton buttonWithType:UIButtonTypeSystem];
+    details.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    details.titleLabel.font = [UIFont boldSystemFontOfSize:22];
+    [details setTitle:[NSString stringWithFormat:@"%@  ›", item[@"name"]] forState:UIControlStateNormal];
+    [details addTarget:self action:@selector(openHero) forControlEvents:UIControlEventTouchUpInside];
+    [self.stack addArrangedSubview:details];
+}
+- (void)openHero {
+    for (UIView *view in self.stack.arrangedSubviews) {
+        if (view != self.resumeShelf && [view isKindOfClass:UICollectionView.class]) {
+            NSDictionary *item = [[self.shelves objectForKey:(UICollectionView *)view] firstObject];
+            if (item) [self details:item];
+            return;
+        }
+    }
+}
+- (void)shelf:(NSString *)name items:(NSArray *)items {
+    UILabel *heading = Caption(22, YES);
+    heading.text = name;
+    [self.stack addArrangedSubview:heading];
+    UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
+    layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
+    layout.itemSize = CGSizeMake(128, 222);
+    layout.minimumLineSpacing = 10;
+    UICollectionView *collection = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
+    collection.backgroundColor = UIColor.blackColor;
+    [collection registerClass:Poster.class forCellWithReuseIdentifier:@"poster"];
+    [self.shelves setObject:items forKey:collection];
+    collection.dataSource = self;
+    collection.delegate = self;
+    [collection.heightAnchor constraintEqualToConstant:224].active = YES;
+    [self.stack addArrangedSubview:collection];
+}
+- (NSInteger)collectionView:(UICollectionView *)collection numberOfItemsInSection:(NSInteger)section {
+    return [self.shelves objectForKey:collection].count;
+}
+- (UICollectionViewCell *)collectionView:(UICollectionView *)collection cellForItemAtIndexPath:(NSIndexPath *)index {
+    Poster *cell = [collection dequeueReusableCellWithReuseIdentifier:@"poster" forIndexPath:index];
+    NSDictionary *item = [self.shelves objectForKey:collection][index.item];
+    cell.caption.text = item[@"name"];
+    cell.accessibilityLabel = item[@"name"];
+    [cell.art show:item[@"poster"]];
+    return cell;
+}
+- (void)collectionView:(UICollectionView *)collection didSelectItemAtIndexPath:(NSIndexPath *)index {
+    [self details:[self.shelves objectForKey:collection][index.item]];
+}
+- (void)details:(NSDictionary *)item {
+    Screen *screen = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    screen.title = item[@"name"];
+    screen.addons = self.settings.addons;
+    screen.mode = @"details";
+    NSMutableDictionary *media = [item mutableCopy];
+    [media removeObjectForKey:@"resumeID"];
+    screen.media = media;
+    screen.status = @"Chargement…";
+    [self.navigationController pushViewController:screen animated:YES];
+    if (item[@"resumeID"]) {
+        [screen updateRows:@[@{@"name":@"Reprendre la lecture", @"action":@"streams",
+            @"id":item[@"resumeID"], @"type":item[@"type"]}] status:nil];
+        return;
+    }
+    NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
+    GetJSON(Resource(manifest, @"meta", item[@"type"], item[@"id"]), ^(NSDictionary *json) {
+        NSDictionary *meta = [json[@"meta"] isKindOfClass:NSDictionary.class] ? json[@"meta"] : @{};
+        NSMutableArray *rows = [NSMutableArray array];
+        NSString *summary = Text(meta[@"description"]);
+        if (summary.length) [rows addObject:@{@"name":summary}];
+        [rows addObject:@{@"name":@"Enregistrer ou retirer de la bibliothèque", @"action":@"bookmark", @"item":item}];
+        if ([item[@"type"] isEqual:@"movie"]) {
+            [rows addObject:@{@"name":@"Voir les sources", @"action":@"streams", @"id":item[@"id"], @"type":@"movie"}];
+        } else {
+            for (id video in List(meta[@"videos"])) {
+                if (![video isKindOfClass:NSDictionary.class] || !Text(video[@"id"]).length) continue;
+                NSString *name = [NSString stringWithFormat:@"S%@ E%@  %@", video[@"season"] ?: @"–", video[@"episode"] ?: @"–", Text(video[@"title"])];
+                [rows addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series"}];
+            }
+            if (rows.count == (summary.length ? 2 : 1)) [rows addObject:@{@"name":@"Aucun épisode disponible."}];
+        }
+        [screen updateRows:rows status:nil];
+    });
+}
+@end
+
+@interface BrowseTabs : UITabBarController
+@end
+@implementation BrowseTabs
+- (void)switchPage:(UISegmentedControl *)sender {
+    NSInteger page = sender.selectedSegmentIndex;
+    self.selectedIndex = page;
+    for (UINavigationController *nav in self.viewControllers) {
+        UISegmentedControl *tabs = (UISegmentedControl *)nav.viewControllers.firstObject.navigationItem.titleView;
+        tabs.selectedSegmentIndex = page;
+    }
+}
+@end
+
+static UIViewController *MakeNavigation(Screen *settings) {
+    NSArray *names = @[@"Accueil", @"Rechercher", @"Bibliothèque", @"Paramètres"];
+    BrowseTabs *root = [BrowseTabs new];
+    NSMutableArray *pages = [NSMutableArray array];
+    for (NSInteger i = 0; i < 4; i++) {
+        UIViewController *page = settings;
+        if (i < 3) {
+            Browse *browse = [Browse new];
+            browse.settings = settings;
+            browse.page = i;
+            page = browse;
+        }
+        page.title = names[i];
+        UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:names];
+        tabs.selectedSegmentIndex = 0;
+        tabs.tintColor = UIColor.whiteColor;
+        [tabs addTarget:root action:@selector(switchPage:) forControlEvents:UIControlEventValueChanged];
+        page.navigationItem.titleView = tabs;
+        UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:page];
+        navigation.navigationBar.barStyle = UIBarStyleBlack;
+        navigation.navigationBar.tintColor = UIColor.whiteColor;
+        [pages addObject:navigation];
+    }
+    root.viewControllers = pages;
+    root.tabBar.hidden = YES;
+    root.tabBar.barStyle = UIBarStyleBlack;
+    root.tabBar.tintColor = UIColor.whiteColor;
+    root.view.tintColor = UIColor.whiteColor;
+    return root;
+}
