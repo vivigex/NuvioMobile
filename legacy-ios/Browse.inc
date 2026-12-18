@@ -594,11 +594,13 @@ static NSArray *Titles(id entries, NSString *type) {
         navigation.distribution = UIStackViewDistributionFillEqually;
         [navigation.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
         for (NSInteger offset = -1; offset <= 1; offset += 2) {
-            PosterGridPager *pager = [PosterGridPager buttonWithType:UIButtonTypeSystem];
+            PosterGridPager *pager = [PosterGridPager new];
             pager.grid = collection;
             pager.items = items;
             pager.offset = offset * (NSInteger)pageSize;
             [pager setTitle:offset < 0 ? @"Page précédente" : @"Page suivante" forState:UIControlStateNormal];
+            [pager setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            [pager setTitleColor:UIColor.darkGrayColor forState:UIControlStateDisabled];
             [pager addTarget:self action:@selector(changeGridPage:) forControlEvents:UIControlEventTouchUpInside];
             pager.enabled = offset > 0;
             [navigation addArrangedSubview:pager];
