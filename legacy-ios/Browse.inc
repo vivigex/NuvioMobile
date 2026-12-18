@@ -88,6 +88,14 @@ static void AddArtworkURLs(NSMutableOrderedSet<NSURL *> *urls, id value) {
 @property (strong) Artwork *art;
 @property (strong) UILabel *caption;
 @end
+
+@interface PosterGridPager : UIButton
+@property (weak) UICollectionView *grid;
+@property (copy) NSArray *items;
+@property NSInteger offset;
+@end
+@implementation PosterGridPager
+@end
 @implementation Poster
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -133,6 +141,7 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (strong) UIView *resumeHeading;
 @property (strong) UIView *resumeShelf;
 @property (strong) UIButton *cloudButton;
+@property (strong) NSMapTable<UICollectionView *, NSLayoutConstraint *> *gridHeights;
 @end
 
 @implementation Browse
@@ -140,6 +149,7 @@ static NSArray *Titles(id entries, NSString *type) {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
     self.shelves = [NSMapTable weakToStrongObjectsMapTable];
+    self.gridHeights = [NSMapTable weakToWeakObjectsMapTable];
     self.scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
     self.scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
@@ -165,6 +175,17 @@ static NSArray *Titles(id entries, NSString *type) {
         [self showRecentSearches];
     }
     if (self.page == 0) [self loadCatalogs:@""];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat width = self.stack.bounds.size.width;
+    if (width <= 0) return;
+    NSInteger columns = MAX(1, (NSInteger)((width + 10) / 138));
+    for (UICollectionView *grid in self.gridHeights.keyEnumerator) {
+        NSInteger count = [self.shelves objectForKey:grid].count;
+        NSInteger rows = (count + columns - 1) / columns;
+        [self.gridHeights objectForKey:grid].constant = rows * 232 - 10;
+    }
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -481,17 +502,62 @@ static NSArray *Titles(id entries, NSString *type) {
     heading.text = name;
     [self.stack addArrangedSubview:heading];
     UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
-    layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
+    BOOL grid = self.page == 2 || self.page == 1;
+    layout.scrollDirection = grid ? UICollectionViewScrollDirectionVertical : UICollectionViewScrollDirectionHorizontal;
     layout.itemSize = CGSizeMake(128, 222);
     layout.minimumLineSpacing = 10;
+    layout.minimumInteritemSpacing = 10;
     UICollectionView *collection = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
     collection.backgroundColor = UIColor.blackColor;
     [collection registerClass:Poster.class forCellWithReuseIdentifier:@"poster"];
-    [self.shelves setObject:items forKey:collection];
+    NSUInteger pageSize = 24;
+    NSArray *visibleItems = grid && items.count > pageSize
+        ? [items subarrayWithRange:NSMakeRange(0, pageSize)] : items;
+    [self.shelves setObject:visibleItems forKey:collection];
     collection.dataSource = self;
     collection.delegate = self;
-    [collection.heightAnchor constraintEqualToConstant:224].active = YES;
+    NSLayoutConstraint *height = [collection.heightAnchor constraintEqualToConstant:224];
+    height.active = YES;
+    if (grid) {
+        collection.scrollEnabled = NO;
+        [self.gridHeights setObject:height forKey:collection];
+    }
     [self.stack addArrangedSubview:collection];
+    if (visibleItems.count < items.count) {
+        UIStackView *navigation = [UIStackView new];
+        navigation.distribution = UIStackViewDistributionFillEqually;
+        [navigation.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+        for (NSInteger offset = -1; offset <= 1; offset += 2) {
+            PosterGridPager *pager = [PosterGridPager buttonWithType:UIButtonTypeSystem];
+            pager.grid = collection;
+            pager.items = items;
+            pager.offset = offset * (NSInteger)pageSize;
+            [pager setTitle:offset < 0 ? @"Page précédente" : @"Page suivante" forState:UIControlStateNormal];
+            [pager addTarget:self action:@selector(changeGridPage:) forControlEvents:UIControlEventTouchUpInside];
+            pager.enabled = offset > 0;
+            [navigation addArrangedSubview:pager];
+        }
+        [self.stack addArrangedSubview:navigation];
+    }
+    [self.view setNeedsLayout];
+}
+- (void)changeGridPage:(PosterGridPager *)pager {
+    UICollectionView *grid = pager.grid;
+    if (!grid) return;
+    NSInteger pageSize = labs(pager.offset);
+    NSInteger start = grid.tag + pager.offset;
+    if (start < 0 || start >= (NSInteger)pager.items.count) return;
+    grid.tag = start;
+    NSUInteger count = MIN((NSUInteger)pageSize, pager.items.count - (NSUInteger)start);
+    [self.shelves setObject:[pager.items subarrayWithRange:NSMakeRange(start, count)] forKey:grid];
+    [grid reloadData];
+    for (PosterGridPager *control in [(UIStackView *)pager.superview arrangedSubviews]) {
+        NSInteger next = start + control.offset;
+        control.enabled = next >= 0 && next < (NSInteger)pager.items.count;
+    }
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    [self.scroll scrollRectToVisible:grid.frame animated:YES];
 }
 - (NSInteger)collectionView:(UICollectionView *)collection numberOfItemsInSection:(NSInteger)section {
     return [self.shelves objectForKey:collection].count;
@@ -532,12 +598,21 @@ static NSArray *Titles(id entries, NSString *type) {
         if ([item[@"type"] isEqual:@"movie"]) {
             [rows addObject:@{@"name":@"Voir les sources", @"action":@"streams", @"id":item[@"id"], @"type":@"movie"}];
         } else {
+            NSMutableDictionary<NSNumber *, NSMutableArray *> *seasons = [NSMutableDictionary dictionary];
             for (id video in List(meta[@"videos"])) {
                 if (![video isKindOfClass:NSDictionary.class] || !Text(video[@"id"]).length) continue;
-                NSString *name = [NSString stringWithFormat:@"S%@ E%@  %@", video[@"season"] ?: @"–", video[@"episode"] ?: @"–", Text(video[@"title"])];
-                [rows addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series"}];
+                NSNumber *season = [video[@"season"] isKindOfClass:NSNumber.class] ? video[@"season"] : @0;
+                if (!seasons[season]) seasons[season] = [NSMutableArray array];
+                NSString *name = [NSString stringWithFormat:@"Épisode %@  %@", video[@"episode"] ?: @"–", Text(video[@"title"])];
+                [seasons[season] addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series"}];
             }
-            if (rows.count == (summary.length ? 2 : 1)) [rows addObject:@{@"name":@"Aucun épisode disponible."}];
+            for (NSNumber *season in [seasons.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                NSString *name = season.integerValue == 0 ? @"Épisodes spéciaux" : [NSString stringWithFormat:@"Saison %@", season];
+                NSArray *episodes = seasons[season];
+                [rows addObject:@{@"name":name, @"action":@"season", @"episodes":episodes,
+                    @"detail":[NSString stringWithFormat:@"%lu épisode(s)", (unsigned long)episodes.count]}];
+            }
+            if (!seasons.count) [rows addObject:@{@"name":@"Aucun épisode disponible."}];
         }
         [screen updateRows:rows status:nil];
     });

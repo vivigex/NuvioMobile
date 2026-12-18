@@ -148,6 +148,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self reloadHome];
     }
 }
+- (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)index {
+    NSDictionary *row = index.row < self.rows.count ? self.rows[index.row] : nil;
+    return row && !row[@"action"] ? UITableViewAutomaticDimension : 62;
+}
 
 - (void)updateRows:(NSArray<NSDictionary *> *)rows status:(NSString *)status {
     self.rows = rows;
@@ -411,6 +415,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self askURL:row[@"name"] placeholder:@"https://…" submit:^(NSURL *url) { [self play:url]; }];
     } else if ([action isEqualToString:@"catalog"]) {
         [self openCatalog:row];
+    } else if ([action isEqualToString:@"season"]) {
+        Screen *season = [self openScreen:row[@"name"] mode:@"season"];
+        season.media = self.media;
+        [season updateRows:row[@"episodes"] status:nil];
     } else if ([action isEqualToString:@"streams"]) {
         [self openStreams:row];
     } else if ([action isEqualToString:@"play"]) {
