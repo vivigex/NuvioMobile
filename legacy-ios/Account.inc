@@ -58,8 +58,10 @@ static void SendAccountRequest(NSString *path, NSDictionary *params, NSString *b
         delegate:[NuvioAccountSessionDelegate new] delegateQueue:nil];
     [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [(NSHTTPURLResponse *)response statusCode];
-        id value = !error && status >= 200 && status < 300 && data.length
-            ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        id value = nil;
+        if (!error && status >= 200 && status < 300) {
+            value = data.length ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:NULL] : NSNull.null;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{ done(status, value); });
     }] resume];
     [session finishTasksAndInvalidate];

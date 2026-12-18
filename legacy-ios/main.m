@@ -100,9 +100,11 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSDictionary *media;
 @property (copy) NSString *videoID;
 @property (strong) id observer;
+@property (copy) void (^syncProgress)(double elapsed, double duration);
+@property double lastSentPosition;
 @end
 @implementation ResumePlayer
-- (void)savePosition {
+- (void)savePositionForClosing:(BOOL)closing {
     if (!self.media || !self.videoID.length) return;
     double seconds = CMTimeGetSeconds(self.player.currentTime);
     if (!isfinite(seconds) || seconds < 3) return;
@@ -115,10 +117,16 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         progress[self.videoID] = @{@"media":self.media, @"seconds":@(seconds), @"date":NSDate.date};
     }
     [defaults setObject:progress forKey:ProgressKey];
+    double change = fabs(seconds - self.lastSentPosition);
+    if (self.syncProgress && isfinite(duration) && duration > 0 &&
+        (change >= 30 || (change >= 1 && (closing || seconds >= duration - 2)))) {
+        self.lastSentPosition = seconds;
+        self.syncProgress(seconds, duration);
+    }
 }
 - (void)dealloc {
     if (_observer) [self.player removeTimeObserver:_observer];
-    [self savePosition];
+    [self savePositionForClosing:YES];
 }
 @end
 
@@ -127,15 +135,46 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSDictionary *media;
 @property (copy) NSString *videoID;
 @property double resumeSeconds;
+@property (copy) NSNumber *seasonNumber;
+@property (copy) NSNumber *episodeNumber;
 @property (copy) NSString *mode;
 @property (copy) NSArray<NSDictionary *> *rows;
 @property (copy) NSArray<NSDictionary *> *addons;
 @property (copy) NSArray<NSDictionary *> *cloudAddons;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
+@property (copy) NSNumber *cloudProfile;
+@property (copy) NSString *cloudSelection;
+@property (weak) Screen *settings;
 @property (copy) NSString *status;
 @end
 
 @implementation Screen
+
+- (void)saveToCloud:(NSDictionary *)item {
+    Screen *settings = self.settings;
+    if (!settings.cloudProfile || ![self.cloudSelection isEqual:settings.cloudSelection] || !AccountConnected()) {
+        [self notice:@"Choisis de nouveau un profil dans Bibliothèque."];
+        return;
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *origin = [defaults stringForKey:@"NuvioSyncClientID"];
+    if (!origin.length) {
+        origin = NSUUID.UUID.UUIDString;
+        [defaults setObject:origin forKey:@"NuvioSyncClientID"];
+    }
+    NSMutableDictionary *entry = [@{@"content_id":item[@"id"], @"content_type":item[@"type"], @"name":item[@"name"],
+        @"added_at":@((long long)(NSDate.date.timeIntervalSince1970 * 1000))} mutableCopy];
+    for (NSString *key in @[@"poster", @"background", @"description"]) {
+        if (Text(item[key]).length) entry[key] = item[key];
+    }
+    if (Text(item[@"releaseInfo"]).length) entry[@"release_info"] = item[@"releaseInfo"];
+    NSString *selection = self.cloudSelection;
+    ProfileRequest(@"sync_push_library_items", @{@"p_profile_id":settings.cloudProfile,
+        @"p_items":@[entry], @"p_origin_client_id":origin}, ^(id result) {
+        if (![selection isEqual:settings.cloudSelection] || !self.view.window) return;
+        [self notice:result ? @"Titre enregistré dans la bibliothèque Nuvio Cloud." : @"Enregistrement Cloud impossible."];
+    });
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -280,14 +319,38 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         tracker.media = self.media;
         tracker.videoID = self.videoID;
         tracker.player = controller.player;
+        Screen *settings = self.settings;
+        NSString *selection = self.cloudSelection;
+        NSString *type = self.media[@"type"];
+        NSString *contentID = self.media[@"id"];
+        NSString *videoID = self.videoID;
+        NSNumber *season = self.seasonNumber;
+        NSNumber *episode = self.episodeNumber;
+        if (settings.cloudProfile && selection.length && contentID.length &&
+            ([type isEqual:@"movie"] || ([type isEqual:@"series"] && season && episode))) {
+            __weak Screen *weakSettings = settings;
+            tracker.syncProgress = ^(double elapsed, double duration) {
+                Screen *current = weakSettings;
+                if (![selection isEqual:current.cloudSelection] || !current.cloudProfile) return;
+                NSMutableDictionary *entry = [@{@"content_id":contentID, @"content_type":type, @"video_id":videoID,
+                    @"position":@((long long)(elapsed * 1000)), @"duration":@((long long)(duration * 1000)),
+                    @"last_watched":@((long long)(NSDate.date.timeIntervalSince1970 * 1000))} mutableCopy];
+                if (season && episode) {
+                    entry[@"season"] = season;
+                    entry[@"episode"] = episode;
+                }
+                ProfileRequest(@"sync_push_watch_progress", @{@"p_profile_id":current.cloudProfile, @"p_entries":@[entry]}, ^(id result) {});
+            };
+        }
         static char trackerKey;
         objc_setAssociatedObject(controller, &trackerKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
         double seconds = self.resumeSeconds > 0 ? self.resumeSeconds : [progress[self.videoID][@"seconds"] doubleValue];
+        tracker.lastSentPosition = seconds;
         if (seconds > 0) [controller.player seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
         __weak ResumePlayer *weakPlayer = tracker;
         tracker.observer = [controller.player addPeriodicTimeObserverForInterval:CMTimeMake(10, 1)
-            queue:dispatch_get_main_queue() usingBlock:^(CMTime time) { [weakPlayer savePosition]; }];
+            queue:dispatch_get_main_queue() usingBlock:^(CMTime time) { [weakPlayer savePositionForClosing:NO]; }];
     }
     controller.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:controller animated:YES completion:^{ [controller.player play]; }];
@@ -298,6 +361,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     screen.title = title;
     screen.mode = mode;
     screen.addons = self.addons;
+    screen.settings = self.settings;
+    screen.cloudSelection = self.cloudSelection;
     screen.status = @"Chargement…";
     [self.navigationController pushViewController:screen animated:YES];
     return screen;
@@ -322,6 +387,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     screen.media = self.media;
     screen.videoID = row[@"id"];
     screen.resumeSeconds = [row[@"resumeSeconds"] doubleValue];
+    screen.seasonNumber = [row[@"season"] isKindOfClass:NSNumber.class] ? row[@"season"] : nil;
+    screen.episodeNumber = [row[@"episode"] isKindOfClass:NSNumber.class] ? row[@"episode"] : nil;
     dispatch_group_t group = dispatch_group_create();
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
@@ -386,6 +453,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                 if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) == errSecSuccess) {
                     self.cloudAddons = nil;
                     self.cloudProgress = nil;
+                    self.cloudProfile = nil;
+                    self.cloudSelection = nil;
                     [self reloadHome];
                 }
             }]];
@@ -400,6 +469,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
             self.deviceLink.finished = ^(NSString *message) { [weakSelf reloadHome]; [weakSelf notice:message]; };
             [self.deviceLink start];
         }
+    } else if ([action isEqualToString:@"cloudBookmark"]) {
+        [self saveToCloud:row[@"item"]];
     } else if ([action isEqualToString:@"bookmark"]) {
         NSDictionary *item = row[@"item"];
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;

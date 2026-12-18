@@ -250,6 +250,8 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
     self.settings.cloudProgress = nil;
     self.settings.cloudAddons = nil;
+    self.settings.cloudProfile = profile[@"profile_index"];
+    self.settings.cloudSelection = NSUUID.UUID.UUIDString;
     [self clearResults];
     [self message:@"Chargement du profil…"];
     [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
@@ -303,6 +305,8 @@ static NSArray *Titles(id entries, NSString *type) {
             NSMutableDictionary *resume = [item mutableCopy];
             resume[@"resumeID"] = video;
             resume[@"resumeSeconds"] = @(position.doubleValue / 1000.0);
+            if ([entry[@"season"] isKindOfClass:NSNumber.class]) resume[@"season"] = entry[@"season"];
+            if ([entry[@"episode"] isKindOfClass:NSNumber.class]) resume[@"episode"] = entry[@"episode"];
             [progress addObject:resume];
         }
         [self enrichProgress:progress generation:generation];
@@ -639,15 +643,18 @@ static NSArray *Titles(id entries, NSString *type) {
     Screen *screen = [[Screen alloc] initWithStyle:UITableViewStylePlain];
     screen.title = item[@"name"];
     screen.addons = [self.settings playbackAddons];
+    screen.settings = self.settings;
+    screen.cloudSelection = self.settings.cloudSelection;
     screen.mode = @"details";
     NSMutableDictionary *media = [item mutableCopy];
-    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds"]];
+    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds", @"season", @"episode"]];
     screen.media = media;
     screen.status = @"Chargement…";
     [self.navigationController pushViewController:screen animated:YES];
     if (item[@"resumeID"]) {
         [screen updateRows:@[@{@"name":@"Reprendre la lecture", @"action":@"streams",
-            @"id":item[@"resumeID"], @"type":item[@"type"], @"resumeSeconds":item[@"resumeSeconds"] ?: @0}] status:nil];
+            @"id":item[@"resumeID"], @"type":item[@"type"], @"resumeSeconds":item[@"resumeSeconds"] ?: @0,
+            @"season":item[@"season"] ?: NSNull.null, @"episode":item[@"episode"] ?: NSNull.null}] status:nil];
         return;
     }
     NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
@@ -665,6 +672,9 @@ static NSArray *Titles(id entries, NSString *type) {
         NSString *summary = Text(meta[@"description"]);
         if (summary.length) [rows addObject:@{@"name":summary}];
         [rows addObject:@{@"name":@"Enregistrer ou retirer de la bibliothèque", @"action":@"bookmark", @"item":item}];
+        if (screen.cloudSelection.length) {
+            [rows addObject:@{@"name":@"Enregistrer dans Nuvio Cloud", @"action":@"cloudBookmark", @"item":item}];
+        }
         if ([item[@"type"] isEqual:@"movie"]) {
             [rows addObject:@{@"name":@"Voir les sources", @"action":@"streams", @"id":item[@"id"], @"type":@"movie"}];
         } else {
@@ -674,7 +684,8 @@ static NSArray *Titles(id entries, NSString *type) {
                 NSNumber *season = [video[@"season"] isKindOfClass:NSNumber.class] ? video[@"season"] : @0;
                 if (!seasons[season]) seasons[season] = [NSMutableArray array];
                 NSString *name = [NSString stringWithFormat:@"Épisode %@  %@", video[@"episode"] ?: @"–", Text(video[@"title"])];
-                [seasons[season] addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series"}];
+                [seasons[season] addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series",
+                    @"season":season, @"episode":video[@"episode"] ?: NSNull.null}];
             }
             for (NSNumber *season in [seasons.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
                 NSString *name = season.integerValue == 0 ? @"Épisodes spéciaux" : [NSString stringWithFormat:@"Saison %@", season];
