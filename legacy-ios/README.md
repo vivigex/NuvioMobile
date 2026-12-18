@@ -17,7 +17,7 @@ Prototype natif indépendant de l’interface Compose, destiné à l’iPad Air 
 - L’association d’appareil et la lecture de la bibliothèque Cloud utilisent la clé cliente publique du serveur officiel, publiée par [Nuvio](https://github.com/NuvioMedia/self-host/blob/main/.env.example). La variable de compilation facultative `NUVIO_PUBLISHABLE_KEY` peut remplacer cette valeur. Les jetons de session sont conservés dans le trousseau de l’iPad.
 - Les adresses d’extensions sont enregistrées localement. Cinemeta fournit des métadonnées. Les liens de lecture proviennent des extensions ajoutées.
 
-La bibliothèque Trakt, la synchronisation des extensions et de la progression entre appareils restent à porter. Le lecteur accepte les sources HTTPS directes compatibles avec AVPlayer sur l’iPad.
+Le choix d’un profil Cloud charge sa bibliothèque, ses extensions actives et sa progression récente pour consultation et reprise sur l’iPad. Les changements effectués sur l’iPad sont enregistrés localement. Le lecteur accepte les sources HTTPS directes compatibles avec AVPlayer sur l’iPad. La bibliothèque Trakt requiert une intégration distincte.
 
 ## Compilation
 

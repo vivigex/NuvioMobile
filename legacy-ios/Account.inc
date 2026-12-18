@@ -49,11 +49,11 @@ static void SendAccountRequest(NSString *path, NSDictionary *params, NSString *b
     NSURL *url = [NSURL URLWithString:[@"https://api.nuvio.tv" stringByAppendingString:path]];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.timeoutInterval = 15;
-    request.HTTPMethod = @"POST";
+    request.HTTPMethod = params ? @"POST" : @"GET";
     [request setValue:key forHTTPHeaderField:@"apikey"];
     if (bearer.length) [request setValue:[@"Bearer " stringByAppendingString:bearer] forHTTPHeaderField:@"Authorization"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:params options:0 error:NULL];
+    if (params) request.HTTPBody = [NSJSONSerialization dataWithJSONObject:params options:0 error:NULL];
     NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration
         delegate:[NuvioAccountSessionDelegate new] delegateQueue:nil];
     [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -68,10 +68,9 @@ static void AccountRequest(NSString *path, NSDictionary *params, void (^done)(id
     SendAccountRequest(path, params, nil, ^(NSInteger status, id value) { done(value); });
 }
 
-static void ProfileRequest(NSString *rpc, NSDictionary *params, void (^done)(id)) {
+static void SignedAccountRequest(NSString *path, NSDictionary *params, void (^done)(id)) {
     NSDictionary *session = ReadSession();
     if (!session) { done(nil); return; }
-    NSString *path = [@"/rest/v1/rpc/" stringByAppendingString:rpc];
     SendAccountRequest(path, params, session[@"access_token"], ^(NSInteger status, id value) {
         if (![ReadSession() isEqual:session]) { done(nil); return; }
         if (status != 401) { done(value); return; }
@@ -89,6 +88,9 @@ static void ProfileRequest(NSString *rpc, NSDictionary *params, void (^done)(id)
             });
         });
     });
+}
+static void ProfileRequest(NSString *rpc, NSDictionary *params, void (^done)(id)) {
+    SignedAccountRequest([@"/rest/v1/rpc/" stringByAppendingString:rpc], params, done);
 }
 
 @interface DeviceLink : NSObject

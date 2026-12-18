@@ -83,6 +83,18 @@ static BOOL ProvidesStreams(NSDictionary *manifest, NSString *type, NSString *id
 static NSString *const ProgressKey = @"NuvioLocalProgress";
 #import "Account.inc"
 
+static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
+    NSString *name = Text(manifest[@"name"]);
+    if (!Text(manifest[@"id"]).length || !name.length) return nil;
+    NSMutableDictionary *definition = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"catalogs", @"resources", @"types", @"idPrefixes"]) {
+        definition[key] = List(manifest[key]);
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:definition options:0 error:NULL];
+    if (!data) return nil;
+    return @{@"url":url.absoluteString, @"name":name, @"data":data, @"manifest":definition};
+}
+
 @interface ResumePlayer : NSObject
 @property (strong) AVPlayer *player;
 @property (copy) NSDictionary *media;
@@ -114,9 +126,12 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
 @property (strong) DeviceLink *deviceLink;
 @property (copy) NSDictionary *media;
 @property (copy) NSString *videoID;
+@property double resumeSeconds;
 @property (copy) NSString *mode;
 @property (copy) NSArray<NSDictionary *> *rows;
 @property (copy) NSArray<NSDictionary *> *addons;
+@property (copy) NSArray<NSDictionary *> *cloudAddons;
+@property (copy) NSArray<NSDictionary *> *cloudProgress;
 @property (copy) NSString *status;
 @end
 
@@ -215,6 +230,17 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
     [self reloadHome];
 }
 
+- (NSArray<NSDictionary *> *)playbackAddons {
+    NSMutableArray *addons = [self.addons mutableCopy];
+    NSMutableSet *urls = [NSMutableSet setWithArray:[self.addons valueForKey:@"url"]];
+    for (NSDictionary *addon in self.cloudAddons) {
+        if ([urls containsObject:addon[@"url"]]) continue;
+        [addons addObject:addon];
+        [urls addObject:addon[@"url"]];
+    }
+    return addons;
+}
+
 - (void)addAddon {
     [self askURL:@"Ajouter une extension Stremio" placeholder:@"https://…/manifest.json" submit:^(NSURL *url) {
         if (![url.lastPathComponent isEqualToString:@"manifest.json"]) {
@@ -224,27 +250,16 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
         self.navigationItem.rightBarButtonItem.enabled = NO;
         GetJSON(url, ^(NSDictionary *manifest) {
             self.navigationItem.rightBarButtonItem.enabled = YES;
-            if (!Text(manifest[@"id"]).length || !Text(manifest[@"name"]).length) {
+            NSDictionary *addon = AddonFromManifest(url, manifest);
+            if (!addon) {
                 [self notice:@"Impossible de lire le manifeste de l’extension."];
-                return;
-            }
-            // Keep the manifest fields used to browse catalogs and find streams.
-            NSMutableDictionary *definition = [NSMutableDictionary dictionary];
-            for (NSString *key in @[@"catalogs", @"resources", @"types", @"idPrefixes"]) {
-                NSArray *array = List(manifest[key]);
-                definition[key] = array;
-            }
-            NSData *data = [NSJSONSerialization dataWithJSONObject:definition options:0 error:NULL];
-            if (!data) {
-                [self notice:@"Le manifeste de l’extension est invalide."];
                 return;
             }
             NSMutableArray *addons = [self.addons mutableCopy];
             for (NSDictionary *addon in self.addons) {
                 if ([addon[@"url"] isEqual:url.absoluteString]) [addons removeObject:addon];
             }
-            [addons addObject:@{@"url": url.absoluteString, @"name": manifest[@"name"],
-                @"data": data, @"manifest": definition}];
+            [addons addObject:addon];
             self.addons = addons;
             [self saveAddons];
         });
@@ -264,7 +279,7 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
         static char trackerKey;
         objc_setAssociatedObject(controller, &trackerKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
-        double seconds = [progress[self.videoID][@"seconds"] doubleValue];
+        double seconds = self.resumeSeconds > 0 ? self.resumeSeconds : [progress[self.videoID][@"seconds"] doubleValue];
         if (seconds > 0) [controller.player seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
         __weak ResumePlayer *weakPlayer = tracker;
         tracker.observer = [controller.player addPeriodicTimeObserverForInterval:CMTimeMake(10, 1)
@@ -302,6 +317,7 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
     Screen *screen = [self openScreen:row[@"name"] mode:@"streams"];
     screen.media = self.media;
     screen.videoID = row[@"id"];
+    screen.resumeSeconds = [row[@"resumeSeconds"] doubleValue];
     dispatch_group_t group = dispatch_group_create();
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
@@ -363,7 +379,11 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
                 message:@"Cet iPad est associé à ton compte." preferredStyle:UIAlertControllerStyleAlert];
             [sheet addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
             [sheet addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-                if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) == errSecSuccess) [self reloadHome];
+                if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) == errSecSuccess) {
+                    self.cloudAddons = nil;
+                    self.cloudProgress = nil;
+                    [self reloadHome];
+                }
             }]];
             [self presentViewController:sheet animated:YES completion:nil];
         } else if (!Text([NSBundle.mainBundle objectForInfoDictionaryKey:@"NuvioPublishableKey"]).length) {

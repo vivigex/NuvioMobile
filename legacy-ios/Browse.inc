@@ -2,6 +2,7 @@
 // Included after Screen to reuse the existing add-on browser and native player.
 static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
 static NSString *const SavedTitles = @"NuvioSavedTitles";
+static NSString *const RecentSearches = @"NuvioRecentSearches";
 
 static UILabel *Caption(CGFloat size, BOOL bold) {
     UILabel *label = [UILabel new];
@@ -131,6 +132,7 @@ static NSArray *Titles(id entries, NSString *type) {
 @property NSInteger page;
 @property (strong) UIView *resumeHeading;
 @property (strong) UIView *resumeShelf;
+@property (strong) UIButton *cloudButton;
 @end
 
 @implementation Browse
@@ -160,6 +162,7 @@ static NSArray *Titles(id entries, NSString *type) {
         self.search.placeholder = @"Rechercher des films, séries…";
         self.search.delegate = self;
         [self.stack addArrangedSubview:self.search];
+        [self showRecentSearches];
     }
     if (self.page == 0) [self loadCatalogs:@""];
 }
@@ -170,10 +173,10 @@ static NSArray *Titles(id entries, NSString *type) {
         self.generation++;
         [self clearResults];
         if (AccountConnected()) {
-            UIButton *cloud = [UIButton buttonWithType:UIButtonTypeSystem];
-            [cloud setTitle:@"Ouvrir la bibliothèque Nuvio d’un profil" forState:UIControlStateNormal];
-            [cloud addTarget:self action:@selector(chooseProfile:) forControlEvents:UIControlEventTouchUpInside];
-            [self.stack addArrangedSubview:cloud];
+            self.cloudButton = [UIButton buttonWithType:UIButtonTypeSystem];
+            [self.cloudButton setTitle:@"Choisir un profil Nuvio Cloud" forState:UIControlStateNormal];
+            [self.cloudButton addTarget:self action:@selector(chooseProfile:) forControlEvents:UIControlEventTouchUpInside];
+            [self.stack addArrangedSubview:self.cloudButton];
         }
         NSArray *items = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
         if (items.count) [self shelf:@"Enregistrés sur cet iPad" items:items];
@@ -192,7 +195,7 @@ static NSArray *Titles(id entries, NSString *type) {
             if (![profile isKindOfClass:NSDictionary.class] || ![profile[@"profile_index"] isKindOfClass:NSNumber.class]) continue;
             [picker addAction:[UIAlertAction actionWithTitle:Text(profile[@"name"]) style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
                 if ([profile[@"pin_enabled"] isEqual:@NO]) {
-                    [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
+                    [self loadProfile:profile generation:generation];
                     return;
                 }
                 UIAlertController *pin = [UIAlertController alertControllerWithTitle:@"Code du profil" message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -207,7 +210,7 @@ static NSArray *Titles(id entries, NSString *type) {
                         if (generation != self.generation || !self.view.window) return;
                         id row = [answer isKindOfClass:NSDictionary.class] ? answer : List(answer).firstObject;
                         if ([row isKindOfClass:NSDictionary.class] && [row[@"unlocked"] isEqual:@YES]) {
-                            [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
+                            [self loadProfile:profile generation:generation];
                         } else [self message:@"Le profil est verrouillé."];
                     });
                 }]];
@@ -218,10 +221,22 @@ static NSArray *Titles(id entries, NSString *type) {
         [self presentViewController:picker animated:YES completion:nil];
     });
 }
+- (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
+    self.settings.cloudProgress = nil;
+    self.settings.cloudAddons = nil;
+    [self clearResults];
+    [self message:@"Chargement du profil…"];
+    [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
+}
 - (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items generation:(NSUInteger)generation {
     ProfileRequest(@"sync_pull_library", @{@"p_profile_id":profile[@"profile_index"], @"p_offset":@(offset), @"p_limit":@100}, ^(id result) {
         if (generation != self.generation || !self.view.window) return;
-        if (![result isKindOfClass:NSArray.class]) { [self message:@"Bibliothèque Nuvio indisponible."]; return; }
+        if (![result isKindOfClass:NSArray.class]) {
+            [self clearResults];
+            [self message:@"Bibliothèque Nuvio indisponible."];
+            [self readCloudProgress:profile library:@[] generation:generation];
+            return;
+        }
         for (id entry in result) {
             if (![entry isKindOfClass:NSDictionary.class]) continue;
             NSString *type = Text(entry[@"content_type"]);
@@ -236,7 +251,89 @@ static NSArray *Titles(id entries, NSString *type) {
             [self clearResults];
             if (items.count) [self shelf:Text(profile[@"name"]) items:items];
             else [self message:@"Aucun titre dans la bibliothèque Nuvio de ce profil."];
+            [self readCloudProgress:profile library:items generation:generation];
         }
+    });
+}
+- (void)readCloudProgress:(NSDictionary *)profile library:(NSArray *)library generation:(NSUInteger)generation {
+    ProfileRequest(@"sync_pull_watch_progress", @{@"p_profile_id":profile[@"profile_index"], @"p_limit":@24}, ^(id result) {
+        if (generation != self.generation || !AccountConnected()) return;
+        if (![result isKindOfClass:NSArray.class]) [self message:@"Progression Cloud indisponible."];
+        NSMutableDictionary *saved = [NSMutableDictionary dictionary];
+        for (NSDictionary *item in library) saved[item[@"id"]] = item;
+        NSMutableArray *progress = [NSMutableArray array];
+        for (id entry in List(result)) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString *identifier = Text(entry[@"content_id"]);
+            NSString *type = Text(entry[@"content_type"]);
+            if (!identifier.length || ![@[@"movie", @"series"] containsObject:type]) continue;
+            NSNumber *position = [entry[@"position"] isKindOfClass:NSNumber.class] ? entry[@"position"] : @0;
+            NSNumber *duration = [entry[@"duration"] isKindOfClass:NSNumber.class] ? entry[@"duration"] : @0;
+            if (position.doubleValue < 3000 || (duration.doubleValue > 0 && position.doubleValue >= duration.doubleValue - 2000)) continue;
+            NSString *video = Text(entry[@"video_id"]);
+            if (!video.length && [type isEqual:@"movie"]) video = identifier;
+            if (!video.length) continue;
+            NSDictionary *item = saved[identifier] ?: @{@"name":identifier, @"id":identifier, @"type":type};
+            NSMutableDictionary *resume = [item mutableCopy];
+            resume[@"resumeID"] = video;
+            resume[@"resumeSeconds"] = @(position.doubleValue / 1000.0);
+            [progress addObject:resume];
+        }
+        [self enrichProgress:progress generation:generation];
+        [self readCloudAddons:profile generation:generation];
+    });
+}
+- (void)enrichProgress:(NSArray<NSMutableDictionary *> *)progress generation:(NSUInteger)generation {
+    dispatch_group_t group = dispatch_group_create();
+    NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
+    for (NSMutableDictionary *item in progress) {
+        if (![item[@"name"] isEqual:item[@"id"]] || ![item[@"id"] hasPrefix:@"tt"]) continue;
+        dispatch_group_enter(group);
+        GetJSON(Resource(manifest, @"meta", item[@"type"], item[@"id"]), ^(NSDictionary *response) {
+            NSDictionary *meta = [response[@"meta"] isKindOfClass:NSDictionary.class] ? response[@"meta"] : @{};
+            for (NSString *key in @[@"name", @"poster", @"background"]) {
+                if (Text(meta[key]).length) item[key] = meta[key];
+            }
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (generation != self.generation || !AccountConnected()) return;
+        self.settings.cloudProgress = progress;
+        if (progress.count) [self shelf:@"Continuer à regarder · Cloud" items:progress];
+    });
+}
+- (void)readCloudAddons:(NSDictionary *)profile generation:(NSUInteger)generation {
+    NSNumber *profileID = [profile[@"uses_primary_addons"] isEqual:@YES] ? @1 : profile[@"profile_index"];
+    NSString *path = [NSString stringWithFormat:@"/rest/v1/addons?profile_id=eq.%ld&order=sort_order.asc&select=url,enabled",
+        (long)profileID.integerValue];
+    SignedAccountRequest(path, nil, ^(id result) {
+        if (generation != self.generation || !AccountConnected()) return;
+        if (![result isKindOfClass:NSArray.class]) { [self message:@"Extensions Cloud indisponibles."]; return; }
+        NSMutableOrderedSet<NSURL *> *urls = [NSMutableOrderedSet orderedSet];
+        for (id entry in result) {
+            if (![entry isKindOfClass:NSDictionary.class] || [entry[@"enabled"] isEqual:@NO]) continue;
+            NSURL *url = HTTPS(Text(entry[@"url"]));
+            if ([url.lastPathComponent isEqual:@"manifest.json"]) [urls addObject:url];
+        }
+        NSMutableDictionary *loaded = [NSMutableDictionary dictionary];
+        dispatch_group_t group = dispatch_group_create();
+        for (NSURL *url in urls) {
+            dispatch_group_enter(group);
+            GetJSON(url, ^(NSDictionary *manifest) {
+                NSDictionary *addon = AddonFromManifest(url, manifest);
+                if (addon) loaded[url] = addon;
+                dispatch_group_leave(group);
+            });
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            if (generation != self.generation || !AccountConnected()) return;
+            NSMutableArray *addons = [NSMutableArray array];
+            for (NSURL *url in urls) if (loaded[url]) [addons addObject:loaded[url]];
+            self.settings.cloudAddons = addons;
+            if (addons.count) [self message:[NSString stringWithFormat:@"%lu extension(s) Cloud disponible(s).", (unsigned long)addons.count]];
+            if (urls.count != addons.count) [self message:@"Certaines extensions Cloud sont injoignables."];
+        });
     });
 }
 - (void)refreshProgress {
@@ -252,6 +349,9 @@ static NSArray *Titles(id entries, NSString *type) {
         if (!media) continue;
         media[@"resumeID"] = key;
         [items addObject:media];
+    }
+    for (NSDictionary *item in self.settings.cloudProgress) {
+        if (!progress[item[@"resumeID"]]) [items addObject:item];
     }
     if (!items.count) return;
     NSUInteger position = [self.stack.arrangedSubviews.firstObject isKindOfClass:Artwork.class] ? 2 : 0;
@@ -276,11 +376,53 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)searchBarSearchButtonClicked:(UISearchBar *)bar {
     [bar resignFirstResponder];
     NSString *term = [bar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (term.length) [self loadCatalogs:term];
+    if (!term.length) return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableArray *recents = [List([defaults objectForKey:RecentSearches]) mutableCopy];
+    [recents removeObject:term];
+    [recents insertObject:term atIndex:0];
+    if (recents.count > 10) [recents removeLastObject];
+    [defaults setObject:recents forKey:RecentSearches];
+    [self loadCatalogs:term];
 }
 - (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
     self.generation++;
     [self clearResults];
+    if (!text.length) [self showRecentSearches];
+}
+- (void)showRecentSearches {
+    NSArray *recents = List([NSUserDefaults.standardUserDefaults objectForKey:RecentSearches]);
+    if (!recents.count) return;
+    [self message:@"Recherches récentes"];
+    for (NSString *term in recents) {
+        UIStackView *row = [UIStackView new];
+        UIButton *search = [UIButton buttonWithType:UIButtonTypeSystem];
+        search.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        [search setTitle:term forState:UIControlStateNormal];
+        [search addTarget:self action:@selector(searchRecent:) forControlEvents:UIControlEventTouchUpInside];
+        UIButton *remove = [UIButton buttonWithType:UIButtonTypeSystem];
+        [remove setTitle:@"×" forState:UIControlStateNormal];
+        remove.accessibilityLabel = [NSString stringWithFormat:@"Supprimer la recherche %@", term];
+        remove.accessibilityIdentifier = term;
+        [remove addTarget:self action:@selector(removeRecent:) forControlEvents:UIControlEventTouchUpInside];
+        [remove.widthAnchor constraintEqualToConstant:44].active = YES;
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+        [row addArrangedSubview:search];
+        [row addArrangedSubview:remove];
+        [self.stack addArrangedSubview:row];
+    }
+}
+- (void)searchRecent:(UIButton *)button {
+    self.search.text = [button titleForState:UIControlStateNormal];
+    [self searchBarSearchButtonClicked:self.search];
+}
+- (void)removeRecent:(UIButton *)button {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableArray *recents = [List([defaults objectForKey:RecentSearches]) mutableCopy];
+    [recents removeObject:button.accessibilityIdentifier];
+    [defaults setObject:recents forKey:RecentSearches];
+    [self clearResults];
+    [self showRecentSearches];
 }
 - (void)loadCatalogs:(NSString *)term {
     NSUInteger generation = ++self.generation;
@@ -368,16 +510,16 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)details:(NSDictionary *)item {
     Screen *screen = [[Screen alloc] initWithStyle:UITableViewStylePlain];
     screen.title = item[@"name"];
-    screen.addons = self.settings.addons;
+    screen.addons = [self.settings playbackAddons];
     screen.mode = @"details";
     NSMutableDictionary *media = [item mutableCopy];
-    [media removeObjectForKey:@"resumeID"];
+    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds"]];
     screen.media = media;
     screen.status = @"Chargement…";
     [self.navigationController pushViewController:screen animated:YES];
     if (item[@"resumeID"]) {
         [screen updateRows:@[@{@"name":@"Reprendre la lecture", @"action":@"streams",
-            @"id":item[@"resumeID"], @"type":item[@"type"]}] status:nil];
+            @"id":item[@"resumeID"], @"type":item[@"type"], @"resumeSeconds":item[@"resumeSeconds"] ?: @0}] status:nil];
         return;
     }
     NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
