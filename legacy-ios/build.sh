@@ -20,7 +20,7 @@ xcrun --sdk iphoneos ibtool --compile "$app/LaunchScreen.storyboardc" \
     --minimum-deployment-target 12.0 --target-device ipad "$source_dir/LaunchScreen.storyboard"
 cp "$source_dir/Info.plist" "$app/Info.plist"
 if [[ -n "${NUVIO_PUBLISHABLE_KEY:-}" ]]; then
-    plutil -insert NuvioPublishableKey -string "$NUVIO_PUBLISHABLE_KEY" "$app/Info.plist"
+    plutil -replace NuvioPublishableKey -string "$NUVIO_PUBLISHABLE_KEY" "$app/Info.plist"
 fi
 plutil -lint "$app/Info.plist"
 

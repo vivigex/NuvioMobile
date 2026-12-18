@@ -14,7 +14,7 @@ Prototype natif indépendant de l’interface Compose, destiné à l’iPad Air 
 - Catalogues de films fournis par les extensions ajoutées et lecture de leurs liens HTTPS directs.
 - Ouverture manuelle de liens HTTPS MP4 ou HLS. Les formats et codecs dépendent d’AVPlayer et de l’iPad.
 - Accueil et recherche de films et séries via Cinemeta, favoris sur l’iPad et reprise locale des titres ouverts depuis une fiche.
-- L’association d’appareil et la lecture de la bibliothèque Nuvio utilisent la variable de compilation facultative `NUVIO_PUBLISHABLE_KEY` (clé cliente publique du serveur officiel). Dans GitHub Actions, le workflow lit la variable de dépôt portant ce nom. Les jetons de session sont conservés dans le trousseau de l’iPad.
+- L’association d’appareil et la lecture de la bibliothèque Cloud utilisent la clé cliente publique du serveur officiel, publiée par [Nuvio](https://github.com/NuvioMedia/self-host/blob/main/.env.example). La variable de compilation facultative `NUVIO_PUBLISHABLE_KEY` peut remplacer cette valeur. Les jetons de session sont conservés dans le trousseau de l’iPad.
 - Les adresses d’extensions sont enregistrées localement. Cinemeta fournit des métadonnées. Les liens de lecture proviennent des extensions ajoutées.
 
 La bibliothèque Trakt, la synchronisation des extensions et de la progression entre appareils restent à porter. Le lecteur accepte les sources HTTPS directes compatibles avec AVPlayer sur l’iPad.

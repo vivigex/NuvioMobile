@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #import <Security/Security.h>
 
-// Only the public client key is supplied at build time. Session data stays in Keychain.
+// The public client key is bundled with the app. Session data stays in Keychain.
+@interface NuvioAccountSessionDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation NuvioAccountSessionDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
+}
+@end
+
 static NSMutableDictionary *AccountQuery(void) {
     return [@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
               (__bridge id)kSecAttrService:@"org.nuviolegacy.account",
@@ -44,7 +54,8 @@ static void SendAccountRequest(NSString *path, NSDictionary *params, NSString *b
     if (bearer.length) [request setValue:[@"Bearer " stringByAppendingString:bearer] forHTTPHeaderField:@"Authorization"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:params options:0 error:NULL];
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration
+        delegate:[NuvioAccountSessionDelegate new] delegateQueue:nil];
     [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [(NSHTTPURLResponse *)response statusCode];
         id value = !error && status >= 200 && status < 300 && data.length
