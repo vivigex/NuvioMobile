@@ -66,14 +66,14 @@ static BOOL MatchesPrefixes(id prefixes, NSString *identifier) {
     return NO;
 }
 
-static BOOL ProvidesStreams(NSDictionary *manifest, NSString *type, NSString *identifier) {
+static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *type, NSString *identifier) {
     for (id resource in List(manifest[@"resources"])) {
-        if ([Text(resource) isEqualToString:@"stream"] &&
+        if ([Text(resource) isEqualToString:name] &&
             [List(manifest[@"types"]) containsObject:type] &&
             MatchesPrefixes(manifest[@"idPrefixes"], identifier)) return YES;
         if (![resource isKindOfClass:NSDictionary.class]) continue;
         NSDictionary *rule = resource;
-        if ([Text(rule[@"name"]) isEqualToString:@"stream"] &&
+        if ([Text(rule[@"name"]) isEqualToString:name] &&
             [List(rule[@"types"] ?: manifest[@"types"]) containsObject:type] &&
             MatchesPrefixes(rule[@"idPrefixes"] ?: manifest[@"idPrefixes"], identifier)) return YES;
     }
@@ -327,7 +327,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSMutableSet *seen = [NSMutableSet set];
     __block NSUInteger failures = 0;
     for (NSDictionary *addon in self.addons) {
-        if (!ProvidesStreams(addon[@"manifest"], row[@"type"] ?: @"movie", row[@"id"])) continue;
+        if (!ProvidesResource(addon[@"manifest"], @"stream", row[@"type"] ?: @"movie", row[@"id"])) continue;
         dispatch_group_enter(group);
         GetJSON(Resource(HTTPS(addon[@"url"]), @"stream", row[@"type"] ?: @"movie", row[@"id"]), ^(NSDictionary *json) {
             if (!json) failures++;

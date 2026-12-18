@@ -142,6 +142,7 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (strong) UIView *resumeShelf;
 @property (strong) UIButton *cloudButton;
 @property (strong) NSMapTable<UICollectionView *, NSLayoutConstraint *> *gridHeights;
+@property (copy) NSArray *loadedAddons;
 @end
 
 @implementation Browse
@@ -189,7 +190,11 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    if (self.page == 0) [self refreshProgress];
+    if (self.page == 0) {
+        NSArray *addons = [self.settings playbackAddons];
+        if (![self.loadedAddons isEqualToArray:addons]) [self loadCatalogs:@""];
+        [self refreshProgress];
+    }
     if (self.page == 2) {
         self.generation++;
         [self clearResults];
@@ -447,6 +452,7 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)loadCatalogs:(NSString *)term {
     NSUInteger generation = ++self.generation;
+    self.loadedAddons = [self.settings playbackAddons];
     [self clearResults];
     [self message:@"Chargement…"];
     NSString *query = [term stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
@@ -472,8 +478,64 @@ static NSArray *Titles(id entries, NSString *type) {
             if (items.count) [self shelf:[type isEqual:@"movie"] ? @"Films" : @"Séries" items:items];
         }
         if (failed) [self message:@"Impossible de charger un catalogue. Vérifie la connexion."];
-        else if (![sections[@"movie"] count] && ![sections[@"series"] count]) [self message:@"Aucun résultat."];
+        BOOL empty = !failed && ![sections[@"movie"] count] && ![sections[@"series"] count];
         if (self.page == 0) [self refreshProgress];
+        [self loadAddonCatalogs:term generation:generation defaultEmpty:empty];
+    });
+}
+- (void)loadAddonCatalogs:(NSString *)term generation:(NSUInteger)generation defaultEmpty:(BOOL)defaultEmpty {
+    NSMutableArray *catalogs = [NSMutableArray array];
+    NSUInteger limit = term.length ? 6 : 12;
+    for (NSDictionary *addon in self.loadedAddons) {
+        for (id catalog in List(addon[@"manifest"][@"catalogs"])) {
+            if (![catalog isKindOfClass:NSDictionary.class] ||
+                ![@[@"movie", @"series"] containsObject:Text(catalog[@"type"])]) continue;
+            BOOL supported = [List(catalog[@"extraSupported"]) containsObject:@"search"];
+            NSMutableSet *required = [NSMutableSet setWithArray:List(catalog[@"extraRequired"])];
+            for (id extra in List(catalog[@"extra"])) {
+                if (![extra isKindOfClass:NSDictionary.class]) continue;
+                NSString *name = Text(extra[@"name"]);
+                if ([name isEqual:@"search"]) supported = YES;
+                if ([extra[@"isRequired"] respondsToSelector:@selector(boolValue)] && [extra[@"isRequired"] boolValue]) {
+                    [required addObject:name];
+                }
+            }
+            if (term.length && supported) [required removeObject:@"search"];
+            if (required.count || (term.length && !supported)) continue;
+            NSURL *url = Resource(HTTPS(addon[@"url"]), @"catalog", catalog[@"type"], Text(catalog[@"id"]));
+            if (!url) continue;
+            if (term.length) {
+                NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+                NSString *query = [term stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
+                parts.percentEncodedPath = [NSString stringWithFormat:@"%@/search=%@.json", parts.percentEncodedPath.stringByDeletingPathExtension, query];
+                url = parts.URL;
+                if (!url) continue;
+            }
+            [catalogs addObject:@{@"url":url, @"type":catalog[@"type"], @"title":
+                [NSString stringWithFormat:@"%@ · %@", addon[@"name"], Text(catalog[@"name"]).length ? catalog[@"name"] : catalog[@"id"]]}];
+            if (catalogs.count == limit) break;
+        }
+        if (catalogs.count == limit) break;
+    }
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableDictionary *results = [NSMutableDictionary dictionary];
+    for (NSDictionary *catalog in catalogs) {
+        dispatch_group_enter(group);
+        GetJSON(catalog[@"url"], ^(NSDictionary *response) {
+            results[catalog[@"url"]] = Titles(response[@"metas"], catalog[@"type"]);
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (generation != self.generation) return;
+        BOOL found = NO;
+        for (NSDictionary *catalog in catalogs) {
+            NSArray *items = results[catalog[@"url"]];
+            if (!items.count) continue;
+            found = YES;
+            [self shelf:catalog[@"title"] items:items];
+        }
+        if (defaultEmpty && !found) [self message:@"Aucun résultat."];
     });
 }
 - (void)hero:(NSDictionary *)item {
@@ -557,7 +619,7 @@ static NSArray *Titles(id entries, NSString *type) {
     }
     [self.view setNeedsLayout];
     [self.view layoutIfNeeded];
-    [self.scroll scrollRectToVisible:grid.frame animated:YES];
+    [self.scroll scrollRectToVisible:[grid convertRect:grid.bounds toView:self.scroll] animated:YES];
 }
 - (NSInteger)collectionView:(UICollectionView *)collection numberOfItemsInSection:(NSInteger)section {
     return [self.shelves objectForKey:collection].count;
@@ -589,6 +651,14 @@ static NSArray *Titles(id entries, NSString *type) {
         return;
     }
     NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
+    if (![item[@"id"] hasPrefix:@"tt"]) {
+        for (NSDictionary *addon in screen.addons) {
+            if (ProvidesResource(addon[@"manifest"], @"meta", item[@"type"], item[@"id"])) {
+                manifest = HTTPS(addon[@"url"]);
+                break;
+            }
+        }
+    }
     GetJSON(Resource(manifest, @"meta", item[@"type"], item[@"id"]), ^(NSDictionary *json) {
         NSDictionary *meta = [json[@"meta"] isKindOfClass:NSDictionary.class] ? json[@"meta"] : @{};
         NSMutableArray *rows = [NSMutableArray array];
