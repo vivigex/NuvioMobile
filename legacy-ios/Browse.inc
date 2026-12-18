@@ -12,22 +12,70 @@ static UILabel *Caption(CGFloat size, BOOL bold) {
 
 @interface Artwork : UIImageView
 @property (strong) NSURLSessionDataTask *download;
+@property (strong) UILabel *placeholder;
+@property NSUInteger generation;
 @end
+
+static void AddArtworkURLs(NSMutableOrderedSet<NSURL *> *urls, id value) {
+    NSURL *url = HTTPS(Text(value));
+    if (!url) return;
+    NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    // MetaHub's extensionless image endpoint can serve WebP even with a JPEG Accept header.
+    if ([parts.host.lowercaseString isEqualToString:@"images.metahub.space"] &&
+        [parts.percentEncodedPath hasSuffix:@"/img"]) {
+        parts.percentEncodedPath = [parts.percentEncodedPath stringByAppendingString:@".jpg"];
+        if (parts.URL) [urls addObject:parts.URL];
+    }
+    [urls addObject:url];
+}
+
 @implementation Artwork
-- (void)show:(id)value {
+- (void)show:(id)value fallback:(id)fallback title:(NSString *)title {
     [self.download cancel];
     self.download = nil;
     self.image = nil;
+    self.generation++;
     self.backgroundColor = [UIColor colorWithWhite:0.1 alpha:1];
     self.contentMode = UIViewContentModeScaleAspectFill;
     self.clipsToBounds = YES;
-    NSURL *url = HTTPS(Text(value));
-    if (!url) return;
+    if (!self.placeholder) {
+        self.placeholder = Caption(16, YES);
+        self.placeholder.textAlignment = NSTextAlignmentCenter;
+        self.placeholder.numberOfLines = 4;
+        self.placeholder.isAccessibilityElement = NO;
+        [self addSubview:self.placeholder];
+    }
+    self.placeholder.text = title;
+    self.placeholder.hidden = NO;
+    NSMutableOrderedSet<NSURL *> *urls = [NSMutableOrderedSet orderedSet];
+    AddArtworkURLs(urls, value);
+    AddArtworkURLs(urls, fallback);
+    [self load:urls.array atIndex:0 generation:self.generation];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.placeholder.frame = CGRectInset(self.bounds, 10, 8);
+}
+- (void)load:(NSArray<NSURL *> *)urls atIndex:(NSUInteger)index generation:(NSUInteger)generation {
+    if (index >= urls.count) return;
+    NSURL *url = urls[index];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 10;
     __weak Artwork *weakSelf = self;
-    self.download = [NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        UIImage *image = !error && data.length ? [UIImage imageWithData:data] : nil;
+    self.download = [NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+        UIImage *image = !error && status >= 200 && status < 300 && data.length
+            ? [UIImage imageWithData:data] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if ([weakSelf.download.originalRequest.URL isEqual:url]) weakSelf.image = image;
+            Artwork *art = weakSelf;
+            if (!art || art.generation != generation) return;
+            art.download = nil;
+            if (image) {
+                art.image = image;
+                art.placeholder.hidden = YES;
+            } else {
+                [art load:urls atIndex:index + 1 generation:generation];
+            }
         });
     }];
     [self.download resume];
@@ -267,7 +315,7 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)hero:(NSDictionary *)item {
     Artwork *art = [Artwork new];
-    [art show:Text(item[@"background"]).length ? item[@"background"] : item[@"poster"]];
+    [art show:item[@"background"] fallback:item[@"poster"] title:item[@"name"]];
     [art.heightAnchor constraintEqualToConstant:250].active = YES;
     [self.stack addArrangedSubview:art];
     UIButton *details = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -311,7 +359,7 @@ static NSArray *Titles(id entries, NSString *type) {
     NSDictionary *item = [self.shelves objectForKey:collection][index.item];
     cell.caption.text = item[@"name"];
     cell.accessibilityLabel = item[@"name"];
-    [cell.art show:item[@"poster"]];
+    [cell.art show:item[@"poster"] fallback:item[@"background"] title:item[@"name"]];
     return cell;
 }
 - (void)collectionView:(UICollectionView *)collection didSelectItemAtIndexPath:(NSIndexPath *)index {
