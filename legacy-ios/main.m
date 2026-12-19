@@ -538,6 +538,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
             [sheet addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
             [sheet addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
                 if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) == errSecSuccess) {
+                    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
                     self.cloudAddons = nil;
                     self.cloudProgress = nil;
                     self.cloudProfile = nil;

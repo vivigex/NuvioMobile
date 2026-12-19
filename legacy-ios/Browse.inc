@@ -143,6 +143,8 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (strong) UIButton *cloudButton;
 @property (strong) NSMapTable<UICollectionView *, NSLayoutConstraint *> *gridHeights;
 @property (copy) NSArray *loadedAddons;
+@property (copy) NSArray *profileLibrary;
+@property BOOL attemptedRememberedProfile;
 @end
 
 @implementation Browse
@@ -154,6 +156,13 @@ static NSArray *Titles(id entries, NSString *type) {
     self.scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
     self.scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    if (self.page == 0) {
+        self.scroll.alwaysBounceVertical = YES;
+        UIRefreshControl *refresh = [UIRefreshControl new];
+        refresh.tintColor = UIColor.whiteColor;
+        [refresh addTarget:self action:@selector(refreshCatalogs) forControlEvents:UIControlEventValueChanged];
+        self.scroll.refreshControl = refresh;
+    }
     [self.view addSubview:self.scroll];
     self.stack = [UIStackView new];
     self.stack.axis = UILayoutConstraintAxisVertical;
@@ -177,6 +186,9 @@ static NSArray *Titles(id entries, NSString *type) {
     }
     if (self.page == 0) [self loadCatalogs:@""];
 }
+- (void)refreshCatalogs {
+    [self loadCatalogs:@""];
+}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGFloat width = self.stack.bounds.size.width;
@@ -197,6 +209,8 @@ static NSArray *Titles(id entries, NSString *type) {
     }
     if (self.page == 2) {
         self.generation++;
+        [self.cloudButton removeFromSuperview];
+        self.cloudButton = nil;
         [self clearResults];
         if (AccountConnected()) {
             self.cloudButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -204,10 +218,31 @@ static NSArray *Titles(id entries, NSString *type) {
             [self.cloudButton addTarget:self action:@selector(chooseProfile:) forControlEvents:UIControlEventTouchUpInside];
             [self.stack addArrangedSubview:self.cloudButton];
         }
+        if (self.settings.cloudProfile && self.profileLibrary) {
+            [self displayCloudLibrary];
+            return;
+        }
         NSArray *items = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
         if (items.count) [self shelf:@"Enregistrés sur cet iPad" items:items];
         else [self message:@"Enregistre un titre depuis sa fiche pour le retrouver ici."];
+        if (AccountConnected() && !self.attemptedRememberedProfile) [self restoreProfile];
     }
+}
+- (void)restoreProfile {
+    self.attemptedRememberedProfile = YES;
+    id saved = [NSUserDefaults.standardUserDefaults objectForKey:@"NuvioRememberedProfile"];
+    if (![saved isKindOfClass:NSNumber.class]) return;
+    NSUInteger generation = self.generation;
+    ProfileRequest(@"sync_pull_profiles", @{}, ^(id result) {
+        if (generation != self.generation || !self.view.window) return;
+        for (id profile in List(result)) {
+            if ([profile isKindOfClass:NSDictionary.class] && [profile[@"profile_index"] isEqual:saved] &&
+                [profile[@"pin_enabled"] isEqual:@NO]) {
+                [self loadProfile:profile generation:generation];
+                return;
+            }
+        }
+    });
 }
 - (void)chooseProfile:(UIButton *)button {
     NSUInteger generation = ++self.generation;
@@ -250,8 +285,12 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
     self.settings.cloudProgress = nil;
     self.settings.cloudAddons = nil;
+    self.profileLibrary = nil;
     self.settings.cloudProfile = profile[@"profile_index"];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([profile[@"pin_enabled"] isEqual:@NO]) [defaults setObject:profile[@"profile_index"] forKey:@"NuvioRememberedProfile"];
+    else [defaults removeObjectForKey:@"NuvioRememberedProfile"];
     [self clearResults];
     [self message:@"Chargement du profil…"];
     [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
@@ -276,12 +315,19 @@ static NSArray *Titles(id entries, NSString *type) {
         if ([result count] == 100) {
             [self readLibrary:profile offset:offset + 100 items:items generation:generation];
         } else {
-            [self clearResults];
-            if (items.count) [self shelf:Text(profile[@"name"]) items:items];
-            else [self message:@"Aucun titre dans la bibliothèque Nuvio de ce profil."];
+            self.profileLibrary = [items copy];
+            [self displayCloudLibrary];
             [self readCloudProgress:profile library:items generation:generation];
         }
     });
+}
+- (void)displayCloudLibrary {
+    [self clearResults];
+    NSArray *local = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
+    if (local.count) [self shelf:@"Enregistrés sur cet iPad" items:local];
+    if (self.profileLibrary.count) [self shelf:@"Bibliothèque Nuvio Cloud" items:self.profileLibrary];
+    else [self message:@"Aucun titre dans la bibliothèque Nuvio de ce profil."];
+    if (self.settings.cloudProgress.count) [self shelf:@"Continuer à regarder · Cloud" items:self.settings.cloudProgress];
 }
 - (void)readCloudProgress:(NSDictionary *)profile library:(NSArray *)library generation:(NSUInteger)generation {
     ProfileRequest(@"sync_pull_watch_progress", @{@"p_profile_id":profile[@"profile_index"], @"p_limit":@24}, ^(id result) {
@@ -394,7 +440,7 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)clearResults {
     for (UIView *view in self.stack.arrangedSubviews.copy) {
-        if (view != self.search) [view removeFromSuperview];
+        if (view != self.search && view != self.cloudButton) [view removeFromSuperview];
     }
 }
 - (void)message:(NSString *)text {
@@ -475,6 +521,7 @@ static NSArray *Titles(id entries, NSString *type) {
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
         if (generation != self.generation) return;
+        [self.scroll.refreshControl endRefreshing];
         [self clearResults];
         if (!term.length && [sections[@"movie"] count]) [self hero:[sections[@"movie"] firstObject]];
         for (NSString *type in @[@"movie", @"series"]) {
