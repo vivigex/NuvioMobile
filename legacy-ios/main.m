@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <objc/runtime.h>
+#import "PluginLanguages.inc"
 
 static NSString *Text(id object) {
     return [object isKindOfClass:NSString.class] ? object : @"";
@@ -103,7 +104,9 @@ static NSString *const LocalPluginsKey = @"NuvioLegacyPluginRepositories";
 static NSString *const DisabledAddonsKey = @"NuvioLegacyDisabledAddonURLs";
 static NSString *const SetupSeenKey = @"NuvioLegacySetupSeen";
 static NSString *const PreferredSubtitleLanguageKey = @"NuvioLegacyPreferredSubtitleLanguage";
+static NSString *const PreferredSourceLanguageKey = @"NuvioLegacyPreferredSourceLanguage";
 static NSString *const OpenSubtitlesManifest = @"https://opensubtitles-v3.strem.io/manifest.json";
+static NSString *const AppleSampleStream = @"https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8";
 
 static NSString *PreferredSubtitleLanguage(void) {
     NSString *configured = [NSUserDefaults.standardUserDefaults stringForKey:PreferredSubtitleLanguageKey];
@@ -111,12 +114,9 @@ static NSString *PreferredSubtitleLanguage(void) {
     return [NSLocale componentsFromLocaleIdentifier:NSLocale.preferredLanguages.firstObject ?: @"fr"][NSLocaleLanguageCode] ?: @"fr";
 }
 
-static NSString *SubtitleLanguageCode(NSString *source) {
-    NSString *code = [source.lowercaseString componentsSeparatedByCharactersInSet:
-        [NSCharacterSet characterSetWithCharactersInString:@"-_"]].firstObject ?: @"";
-    NSDictionary *aliases = @{@"fra":@"fr", @"fre":@"fr", @"french":@"fr", @"eng":@"en", @"spa":@"es",
-        @"deu":@"de", @"ger":@"de", @"ita":@"it", @"por":@"pt", @"jpn":@"ja", @"ara":@"ar"};
-    return aliases[code] ?: code;
+static NSString *PreferredSourceLanguage(void) {
+    NSString *configured = [NSUserDefaults.standardUserDefaults stringForKey:PreferredSourceLanguageKey];
+    return configured.length ? configured : PreferredSubtitleLanguage();
 }
 
 static NSString *WatchKey(NSDictionary *item) {
@@ -276,6 +276,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSString *playingEpisodeID;
 @property (copy) void (^finishSetup)(void);
 @property (copy) void (^selectPlayerTrack)(NSDictionary *track);
+@property (copy) NSArray<NSDictionary *> *scannedRepositories;
+@property (copy) NSArray<NSDictionary *> *sourceManifests;
+@property NSUInteger sourceRepositoryOffset;
+@property BOOL scanningSourceManifests;
 @end
 
 static BOOL SameSourceSession(Screen *screen, Screen *settings) {
@@ -485,7 +489,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
         NSString *language = PreferredSubtitleLanguage();
         NSIndexSet *preferred = [tracks indexesOfObjectsPassingTest:^BOOL(NSDictionary *track, NSUInteger index, BOOL *stop) {
-            return [SubtitleLanguageCode(Text(track[@"language"])) isEqual:language];
+            return [PluginLanguageCode(track[@"language"]) isEqual:PluginLanguageCode(language)];
         }];
         NSMutableArray *ordered = [[tracks objectsAtIndexes:preferred] mutableCopy];
         NSMutableArray *others = [tracks mutableCopy];
@@ -771,6 +775,11 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [self reloadHome];
     }
 }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if ([self.mode isEqual:@"setup"]) [self reloadSetup];
+    else if ([self.mode isEqual:@"recommendedSources"]) [self reloadRecommendedSources];
+}
 - (void)cloudLibraryChanged:(NSNotification *)notification {
     [self updateCloudLibraryButton];
 }
@@ -899,6 +908,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 - (void)reloadSourcesSettings {
     Screen *settings = self.settings;
     NSMutableArray *rows = [NSMutableArray arrayWithArray:@[
+        @{@"name":@"Sources recommandées", @"detail":@"Trouver les dépôts dans ta langue", @"action":@"recommendedSources"},
         @{@"name":@"Ajouter une extension", @"detail":@"Adresse du manifeste Stremio", @"action":@"addAddon"},
         @{@"name":@"Ajouter un dépôt de plugins", @"detail":@"Adresse du manifeste Nuvio", @"action":@"addPlugin"}
     ]];
@@ -943,6 +953,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         @{@"name":hasSubtitles ? @"OpenSubtitles v3 est actif" : @"Ajouter OpenSubtitles v3",
           @"detail":[NSString stringWithFormat:@"Sous-titres multilingues · %@ en priorité", languageName],
           @"action":hasSubtitles ? @"cloudProviders" : @"setupSubtitles"},
+        @{@"name":@"Sources recommandées", @"detail":@"Extensions et dépôts selon ta langue", @"action":@"recommendedSources"},
         @{@"name":@"Extensions et plugins", @"detail":@"Ajoute tes sources ou retrouve celles de ton profil.", @"action":@"cloudProviders"},
         @{@"name":@"Créer un Client ID Trakt", @"detail":@"Facultatif · puis associe Trakt dans Paramètres.", @"action":@"traktApplications"},
         @{@"name":@"Configurer TMDB", @"detail":TMDBToken().length ? @"Jeton enregistré sur cet iPad" :
@@ -950,6 +961,111 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     ]];
     if (self.finishSetup) [rows addObject:@{@"name":@"Continuer vers l’accueil", @"action":@"finishSetup"}];
     [self updateRows:rows status:nil];
+}
+
+- (void)reloadRecommendedSources {
+    if (!SameSourceSession(self, self.settings)) {
+        [self updateRows:@[] status:@"Le profil a changé."];
+        return;
+    }
+    NSString *language = PreferredSourceLanguage();
+    NSString *name = [[NSLocale localeWithLocaleIdentifier:@"fr"] localizedStringForLanguageCode:language] ?: language;
+    BOOL hasSubtitles = NO;
+    for (NSDictionary *addon in [self.settings playbackAddons]) {
+        if ([addon[@"url"] isEqual:OpenSubtitlesManifest]) { hasSubtitles = YES; break; }
+    }
+    NSMutableArray *rows = [NSMutableArray arrayWithArray:@[
+        @{@"name":@"Langue des sources", @"detail":name.capitalizedString, @"action":@"sourceLanguage"},
+        @{@"name":hasSubtitles ? @"OpenSubtitles v3 est actif" : @"Ajouter OpenSubtitles v3",
+          @"detail":@"Extension de sous-titres multilingue", @"action":hasSubtitles ? @"cloudProviders" : @"setupSubtitles"},
+        @{@"name":@"Essayer le lecteur", @"detail":@"Vidéo de test Apple · pistes audio et sous-titres", @"action":@"playSample"}
+    ]];
+    NSArray *repositories = self.scannedRepositories ?: [self.settings allPlugins];
+    if (self.scanningSourceManifests) {
+        [rows addObject:@{@"name":@"Lecture des manifestes des dépôts…"}];
+    } else if (repositories.count) {
+        NSString *action = @"Lire les langues de mes dépôts";
+        if (self.sourceRepositoryOffset) action = self.sourceRepositoryOffset < repositories.count ? @"Vérifier les dépôts suivants" : @"Relire mes dépôts";
+        [rows addObject:@{@"name":action, @"detail":@"Consulte les manifestes HTTPS de tes dépôts.", @"action":@"scanSourceLanguages"}];
+    } else {
+        [rows addObject:@{@"name":@"Ajouter ou retrouver mes dépôts", @"detail":@"Les recommandations utilisent les dépôts configurés.", @"action":@"cloudProviders"}];
+    }
+    NSUInteger matches = 0;
+    for (NSDictionary *entry in self.sourceManifests) {
+        NSUInteger count = PluginLanguageMatches(entry[@"manifest"], language);
+        if (!count) continue;
+        matches++;
+        NSDictionary *repository = entry[@"repository"];
+        BOOL enabled = [self.settings.enabledPluginURLs containsObject:repository[@"url"]];
+        NSString *detail = count == 1 ? @"1 plugin déclare cette langue" :
+            [NSString stringWithFormat:@"%lu plugins déclarent cette langue", (unsigned long)count];
+        if (enabled) detail = [detail stringByAppendingString:@" · Autorisé"];
+        [rows addObject:@{@"name":repository[@"name"], @"detail":detail, @"action":@"authorizePlugin", @"plugin":repository}];
+    }
+    if (self.sourceRepositoryOffset && !matches && !self.scanningSourceManifests) {
+        [rows addObject:@{@"name":@"Aucun dépôt vérifié n’a déclaré cette langue."}];
+    }
+    if (!self.scanningSourceManifests && self.sourceManifests.count < self.sourceRepositoryOffset) {
+        [rows addObject:@{@"name":@"Certains manifestes étaient injoignables ou illisibles."}];
+    }
+    [self updateRows:rows status:nil];
+}
+
+- (void)scanSourceLanguages {
+    Screen *settings = self.settings;
+    if (self.scanningSourceManifests || !SameSourceSession(self, settings)) return;
+    if (!self.scannedRepositories || self.sourceRepositoryOffset >= self.scannedRepositories.count) {
+        self.scannedRepositories = [settings allPlugins];
+        self.sourceRepositoryOffset = 0;
+        self.sourceManifests = @[];
+    }
+    NSUInteger count = MIN(8, self.scannedRepositories.count - self.sourceRepositoryOffset);
+    if (!count) { [self reloadRecommendedSources]; return; }
+    NSArray *repositories = [self.scannedRepositories subarrayWithRange:NSMakeRange(self.sourceRepositoryOffset, count)];
+    self.scanningSourceManifests = YES;
+    [self reloadRecommendedSources];
+    NSMutableDictionary *results = [NSMutableDictionary dictionary];
+    dispatch_group_t group = dispatch_group_create();
+    for (NSDictionary *entry in repositories) {
+        NSURL *url = HTTPS(Text(entry[@"url"]));
+        if (!url) continue;
+        dispatch_group_enter(group);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSDictionary *response = PluginReadURL(url, url, 4);
+            NSData *data = [Text(response[@"body"]) dataUsingEncoding:NSUTF8StringEncoding];
+            id manifest = [response[@"status"] isEqual:@200] && data.length ?
+                [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([manifest isKindOfClass:NSDictionary.class] && [manifest[@"scrapers"] isKindOfClass:NSArray.class]) {
+                    results[entry[@"url"]] = @{@"manifest":manifest, @"repository":entry};
+                }
+                dispatch_group_leave(group);
+            });
+        });
+    }
+    __weak Screen *weakSelf = self;
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        Screen *active = weakSelf;
+        if (!active) return;
+        active.scanningSourceManifests = NO;
+        if (SameSourceSession(active, settings)) {
+            NSMutableArray *combined = [active.sourceManifests mutableCopy];
+            for (NSDictionary *entry in repositories) {
+                NSDictionary *result = results[entry[@"url"]];
+                if (result) [combined addObject:result];
+            }
+            active.sourceManifests = combined;
+            active.sourceRepositoryOffset += count;
+        }
+        [active reloadRecommendedSources];
+    });
+}
+
+- (void)showRecommendedSources {
+    Screen *screen = [self openScreen:@"Sources recommandées" mode:@"recommendedSources"];
+    screen.settings = self.settings ?: self;
+    screen.cloudSelection = screen.settings.cloudSelection;
+    [screen reloadRecommendedSources];
 }
 
 - (Screen *)setupScreen {
@@ -1096,19 +1212,22 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     });
 }
 
-- (void)selectSubtitleLanguage {
+- (void)selectLanguageForSources:(BOOL)sources {
     NSDictionary *names = @{@"fr":@"Français", @"en":@"Anglais", @"es":@"Espagnol", @"de":@"Allemand",
         @"it":@"Italien", @"pt":@"Portugais", @"ja":@"Japonais", @"ar":@"Arabe"};
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Langue des sous-titres" message:nil
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:sources ? @"Langue des sources" : @"Langue des sous-titres" message:nil
         preferredStyle:UIAlertControllerStyleAlert];
     NSArray *options = @[@"", @"fr", @"en", @"es", @"de", @"it", @"pt", @"ja", @"ar"];
     for (NSString *code in options) {
-        [alert addAction:[UIAlertAction actionWithTitle:names[code] ?: @"Langue de l’iPad" style:UIAlertActionStyleDefault
+        NSString *automatic = sources ? @"Langue des sous-titres" : @"Langue de l’iPad";
+        [alert addAction:[UIAlertAction actionWithTitle:names[code] ?: automatic style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *action) {
                 NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-                if (code.length) [defaults setObject:code forKey:PreferredSubtitleLanguageKey];
-                else [defaults removeObjectForKey:PreferredSubtitleLanguageKey];
-                [self reloadSetup];
+                NSString *key = sources ? PreferredSourceLanguageKey : PreferredSubtitleLanguageKey;
+                if (code.length) [defaults setObject:code forKey:key];
+                else [defaults removeObjectForKey:key];
+                if (sources) [self reloadRecommendedSources];
+                else [self reloadSetup];
             }]];
     }
     [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
@@ -1136,7 +1255,8 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
                 if (!settings.enabledPluginURLs) settings.enabledPluginURLs = [NSMutableSet set];
                 [settings.enabledPluginURLs addObject:url];
             }
-            [self reloadSourcesSettings];
+            if ([self.mode isEqual:@"recommendedSources"]) [self reloadRecommendedSources];
+            else [self reloadSourcesSettings];
         }]];
     if (local) {
         [alert addAction:[UIAlertAction actionWithTitle:@"Retirer de cet iPad" style:UIAlertActionStyleDestructive
@@ -1300,6 +1420,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [settings saveAddons];
         if ([self.mode isEqual:@"sourcesSettings"]) [self reloadSourcesSettings];
         if ([self.mode isEqual:@"setup"]) [self reloadSetup];
+        if ([self.mode isEqual:@"recommendedSources"]) [self reloadRecommendedSources];
     });
 }
 
@@ -1738,6 +1859,14 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [self configureTrakt];
     } else if ([action isEqualToString:@"cloudProviders"]) {
         [self showSourcesSettings];
+    } else if ([action isEqualToString:@"recommendedSources"]) {
+        [self showRecommendedSources];
+    } else if ([action isEqualToString:@"scanSourceLanguages"]) {
+        [self scanSourceLanguages];
+    } else if ([action isEqualToString:@"sourceLanguage"]) {
+        [self selectLanguageForSources:YES];
+    } else if ([action isEqualToString:@"playSample"]) {
+        [self play:HTTPS(AppleSampleStream)];
     } else if ([action isEqualToString:@"addAddon"]) {
         [self addAddon];
     } else if ([action isEqualToString:@"addPlugin"]) {
@@ -1751,7 +1880,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     } else if ([action isEqualToString:@"setupSubtitles"]) {
         [self installAddon:HTTPS(OpenSubtitlesManifest)];
     } else if ([action isEqualToString:@"subtitleLanguage"]) {
-        [self selectSubtitleLanguage];
+        [self selectLanguageForSources:NO];
     } else if ([action isEqualToString:@"setupTMDB"]) {
         [self configureTMDB];
     } else if ([action isEqualToString:@"traktApplications"]) {
