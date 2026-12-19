@@ -21,19 +21,29 @@ int main(void) {
         assert(!PluginSameOrigin([NSURL URLWithString:@"https://user@my-addon.invalid/media"], origin));
         NSString *script = @"exports.getStreams = async (id, type, season, episode) => [{ title: `${id}:${type}:${season}:${episode}`,"
             @"url:'https://example.invalid/video.mp4', subtitles:[{url:'https://example.invalid/fr.srt', language:'fra'}] }];";
-        NSArray *result = RunPluginScript(script, args, @"fixture", origin, 2, NULL);
+        NSArray *result = RunPluginScript(script, args, @"fixture", origin, 2, nil, nil, NULL);
         assert(result.count == 1 && [result.firstObject[@"title"] isEqual:@"42:tv:2:3"]);
         assert([result.firstObject[@"subtitles"] firstObject] != nil);
         NSArray *episodicResult = RunPluginScript(
             @"exports.getStreams = (_, type) => type === 'series' ? [{url:'https://example.invalid/episode.mp4'}] : [];",
-            seriesArgs, @"fixture", origin, 2, NULL);
+            seriesArgs, @"fixture", origin, 2, nil, nil, NULL);
         assert(episodicResult.count == 1);
         BOOL blockedOrigin = NO;
+        NSMutableOrderedSet *requests = [NSMutableOrderedSet orderedSet];
         NSArray *blocked = RunPluginScript(
             @"exports.getStreams = async () => { try { await fetch('https://other.invalid/private') } catch (_) {} return [] }",
-            args, @"fixture", origin, 2, &blockedOrigin);
+            args, @"fixture", origin, 2, nil, requests, &blockedOrigin);
         assert(blocked && !blocked.count && blockedOrigin);
-        assert(!RunPluginScript(@"while (true) {}", args, @"fixture", origin, 0.1, NULL));
+        assert([requests.firstObject isEqual:@"other.invalid"]);
+        NSSet *allowed = [NSSet setWithObject:@"other.invalid"];
+        assert(PluginMayRequestURL([NSURL URLWithString:@"https://OTHER.invalid:443/media"], origin, allowed, nil));
+        assert(!PluginMayRequestURL([NSURL URLWithString:@"https://other.invalid:444/media"], origin, allowed, nil));
+        assert(!PluginMayRequestURL([NSURL URLWithString:@"https://other.invalid.evil.invalid/media"], origin, allowed, nil));
+        assert(!PluginMayRequestURL([NSURL URLWithString:@"https://user@other.invalid/media"], origin, allowed, nil));
+        assert(!PluginMayRequestURL([NSURL URLWithString:@"http://other.invalid/media"], origin, allowed, nil));
+        assert(!PluginMayRequestURL([NSURL URLWithString:@"https://127.0.0.1/media"], origin, nil, requests));
+        assert(requests.count == 1);
+        assert(!RunPluginScript(@"while (true) {}", args, @"fixture", origin, 0.1, nil, nil, NULL));
     }
     return 0;
 }

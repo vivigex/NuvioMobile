@@ -9,6 +9,21 @@ static BOOL PluginSameOrigin(NSURL *url, NSURL *origin) {
         (url.port ?: @443).integerValue == (origin.port ?: @443).integerValue;
 }
 
+static BOOL PluginMayRequestURL(NSURL *url, NSURL *origin, NSSet<NSString *> *allowedHosts,
+    NSMutableOrderedSet<NSString *> *requestedHosts) {
+    if (PluginSameOrigin(url, origin)) return YES;
+    if (![url.scheme.lowercaseString isEqual:@"https"] || url.user || url.password ||
+        (url.port && url.port.integerValue != 443)) return NO;
+    NSString *host = url.host.lowercaseString;
+    if (!host.length || host.length > 253 ||
+        [host rangeOfString:@"^([a-z0-9][a-z0-9-]{0,62}\\.)+[a-z][a-z0-9-]{1,62}$" options:NSRegularExpressionSearch].location == NSNotFound ||
+        [host hasSuffix:@".local"] || [host hasSuffix:@".localhost"] ||
+        [host hasSuffix:@".internal"] || [host hasSuffix:@".home.arpa"]) return NO;
+    if ([allowedHosts containsObject:host]) return YES;
+    if (requestedHosts.count < 12) [requestedHosts addObject:host];
+    return NO;
+}
+
 @interface PluginRequestDelegate : NSObject <NSURLSessionTaskDelegate>
 @end
 @implementation PluginRequestDelegate
@@ -55,6 +70,8 @@ static NSDictionary *PluginReadURL(NSURL *url, NSURL *origin, NSTimeInterval tim
 @property NSTimeInterval deadline;
 @property NSUInteger networkRequests;
 @property BOOL blockedOrigin;
+@property (copy) NSSet<NSString *> *allowedHosts;
+@property (strong) NSMutableOrderedSet<NSString *> *requestedHosts;
 @end
 @implementation PluginInvocation
 @end
@@ -72,11 +89,11 @@ static JSValue PluginFetch(JSContext *ctx, JSValueConst selfValue, int argc, JSV
     NSString *address = [NSString stringWithUTF8String:input];
     JS_FreeCString(ctx, input);
     NSURL *url = [NSURL URLWithString:address ?: @"" relativeToURL:call.origin].absoluteURL;
-    if (!PluginSameOrigin(url, call.origin)) {
+    if (!PluginMayRequestURL(url, call.origin, call.allowedHosts, call.requestedHosts)) {
         call.blockedOrigin = YES;
         return JS_ThrowTypeError(ctx, "Plugin request outside repository origin");
     }
-    NSDictionary *response = PluginReadURL(url, call.origin, MIN(5, call.deadline - NSProcessInfo.processInfo.systemUptime));
+    NSDictionary *response = PluginReadURL(url, url, MIN(5, call.deadline - NSProcessInfo.processInfo.systemUptime));
     if (!response) return JS_ThrowTypeError(ctx, "Plugin HTTPS request failed");
     JSValue result = JS_NewObject(ctx);
     if (JS_IsException(result)) return result;
@@ -87,7 +104,7 @@ static JSValue PluginFetch(JSContext *ctx, JSValueConst selfValue, int argc, JSV
 }
 
 static NSArray *RunPluginScript(NSString *script, NSArray *args, NSString *scraperID, NSURL *origin,
-    NSTimeInterval limit, BOOL *blockedOrigin) {
+    NSTimeInterval limit, NSSet<NSString *> *allowedHosts, NSMutableOrderedSet<NSString *> *requestedHosts, BOOL *blockedOrigin) {
     NSUInteger codeLength = [script lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     if (!codeLength || codeLength > 1024 * 1024) return nil;
     NSData *argsJSON = [NSJSONSerialization dataWithJSONObject:args options:0 error:NULL];
@@ -100,6 +117,8 @@ static NSArray *RunPluginScript(NSString *script, NSArray *args, NSString *scrap
     JS_SetMaxStackSize(runtime, 384 * 1024);
     __attribute__((objc_precise_lifetime)) PluginInvocation *call = [PluginInvocation new];
     call.origin = origin;
+    call.allowedHosts = allowedHosts;
+    call.requestedHosts = requestedHosts;
     call.deadline = NSProcessInfo.processInfo.systemUptime + limit;
     JS_SetInterruptHandler(runtime, PluginInterrupted, (__bridge void *)call);
     JSContext *ctx = JS_NewContext(runtime);

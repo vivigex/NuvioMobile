@@ -10,13 +10,16 @@ static NSString *PluginTMDB(NSDictionary *item) {
     return identifier;
 }
 
-static NSArray *CompatiblePluginSources(NSArray *repositories, NSArray *args, NSString **emptyStatus) {
+static NSArray *CompatiblePluginSources(NSArray *repositories, NSArray *args, NSDictionary *hostPermissions, NSString **emptyStatus) {
     NSMutableArray *sources = [NSMutableArray array];
+    NSMutableArray *permissions = [NSMutableArray array];
     NSMutableOrderedSet<NSString *> *reasons = [NSMutableOrderedSet orderedSet];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
     for (NSDictionary *repo in repositories) {
         if (deadline.timeIntervalSinceNow <= 0) break;
         NSURL *manifestURL = HTTPS(repo[@"url"]);
+        NSSet *allowedHosts = hostPermissions[repo[@"url"]];
+        NSMutableOrderedSet *requestedHosts = [NSMutableOrderedSet orderedSet];
         NSDictionary *response = PluginReadURL(manifestURL, manifestURL, MIN(4, deadline.timeIntervalSinceNow));
         if ([response[@"status"] integerValue] != 200) {
             [reasons addObject:@"dépôt inaccessible"];
@@ -36,18 +39,18 @@ static NSArray *CompatiblePluginSources(NSArray *repositories, NSArray *args, NS
             NSArray *scraperArgs = PluginArgumentsForTypes(args, List(scraper[@"supportedTypes"]));
             if (!scraperArgs) continue;
             NSURL *scriptURL = PluginScriptURL(manifestURL, filename);
-            if (scriptURL && !PluginSameOrigin(scriptURL, manifestURL)) {
+            if (scriptURL && !PluginMayRequestURL(scriptURL, manifestURL, allowedHosts, requestedHosts)) {
                 [reasons addObject:@"script hébergé sur un autre domaine"];
                 continue;
             }
-            NSDictionary *code = PluginReadURL(scriptURL, manifestURL, MIN(4, deadline.timeIntervalSinceNow));
+            NSDictionary *code = PluginReadURL(scriptURL, scriptURL, MIN(4, deadline.timeIntervalSinceNow));
             if ([code[@"status"] integerValue] != 200) {
                 [reasons addObject:@"script inaccessible"];
                 continue;
             }
             BOOL blockedOrigin = NO;
             NSArray *results = RunPluginScript(Text(code[@"body"]), scraperArgs, Text(scraper[@"id"]), manifestURL,
-                MIN(7, deadline.timeIntervalSinceNow), &blockedOrigin);
+                MIN(7, deadline.timeIntervalSinceNow), allowedHosts, requestedHosts, &blockedOrigin);
             if (blockedOrigin) [reasons addObject:@"requête vers un autre domaine bloquée"];
             else if (!results) [reasons addObject:@"script non exécuté ou résultat invalide"];
             for (id stream in results) {
@@ -65,12 +68,19 @@ static NSArray *CompatiblePluginSources(NSArray *repositories, NSArray *args, NS
                 if (sources.count >= 100) break;
             }
         }
+        for (NSString *host in requestedHosts) {
+            if (permissions.count >= 24) break;
+            [permissions addObject:@{@"name":host, @"detail":Text(repo[@"name"]), @"action":@"authorizePluginHost",
+                @"pluginURL":repo[@"url"]}];
+        }
     }
     if (deadline.timeIntervalSinceNow <= 0) [reasons addObject:@"délai de recherche dépassé"];
-    if (emptyStatus && !sources.count) {
+    if (emptyStatus && permissions.count) {
+        *emptyStatus = @"Touche un domaine ci-dessous pour examiner la demande du plugin et relancer la recherche.";
+    } else if (emptyStatus && !sources.count) {
         *emptyStatus = reasons.count
             ? [NSString stringWithFormat:@"Aucune source lisible (%@).", [reasons.array componentsJoinedByString:@", "]]
             : @"Les plugins n’ont renvoyé aucune source pour ce titre.";
     }
-    return sources;
+    return [sources arrayByAddingObjectsFromArray:permissions];
 }

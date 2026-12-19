@@ -295,6 +295,7 @@ static NSArray *Titles(id entries, NSString *type) {
     self.settings.cloudAddons = nil;
     self.settings.cloudPlugins = nil;
     self.settings.enabledPluginURLs = [NSMutableSet set];
+    self.settings.pluginHostPermissions = nil;
     self.profileLibrary = nil;
     self.settings.cloudProfile = profile[@"profile_index"];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;

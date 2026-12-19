@@ -167,6 +167,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray<NSDictionary *> *cloudAddons;
 @property (copy) NSArray<NSDictionary *> *cloudPlugins;
 @property (strong) NSMutableSet<NSString *> *enabledPluginURLs;
+@property (strong) NSMutableDictionary<NSString *, NSSet<NSString *> *> *pluginHostPermissions;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
 @property (copy) NSNumber *cloudProfile;
 @property (copy) NSString *cloudSelection;
@@ -589,7 +590,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [alert addAction:[UIAlertAction actionWithTitle:enabled ? @"Désactiver" : @"Autoriser pour cette session"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             if (![self.cloudSelection isEqual:settings.cloudSelection]) return;
-            if (enabled) [settings.enabledPluginURLs removeObject:url];
+            if (enabled) {
+                [settings.enabledPluginURLs removeObject:url];
+                [settings.pluginHostPermissions removeObjectForKey:url];
+            }
             else [settings.enabledPluginURLs addObject:url];
             NSMutableArray *rows = [self.rows mutableCopy];
             for (NSUInteger i = 0; i < rows.count; i++) {
@@ -619,17 +623,20 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self notice:@"Choisis un épisode depuis la fiche de la série."];
         return;
     }
-    Screen *screen = [self openScreen:@"Sources des plugins" mode:@"pluginStreams"];
+    Screen *screen = [self.mode isEqualToString:@"pluginStreams"] ? self :
+        [self openScreen:@"Sources des plugins" mode:@"pluginStreams"];
     screen.videoID = self.videoID;
     screen.resourceType = self.resourceType;
     screen.media = self.media;
     screen.seasonNumber = self.seasonNumber;
     screen.episodeNumber = self.episodeNumber;
     screen.resumeSeconds = self.resumeSeconds;
+    [screen updateRows:@[] status:@"Recherche des sources…"];
     NSArray *args = @[tmdb, series ? @"tv" : @"movie", self.seasonNumber ?: NSNull.null, self.episodeNumber ?: NSNull.null];
+    NSDictionary *hostPermissions = [settings.pluginHostPermissions copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *emptyStatus = nil;
-        NSArray *rows = CompatiblePluginSources(repositories, args, &emptyStatus);
+        NSArray *rows = CompatiblePluginSources(repositories, args, hostPermissions, &emptyStatus);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (![screen.cloudSelection isEqual:settings.cloudSelection]) {
                 [screen updateRows:@[] status:@"Le profil Cloud a changé."];
@@ -638,6 +645,30 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
             [screen updateRows:rows status:emptyStatus];
         });
     });
+}
+
+- (void)authorizePluginHost:(NSDictionary *)row {
+    Screen *settings = self.settings;
+    NSString *repository = row[@"pluginURL"];
+    NSString *host = row[@"name"];
+    if (![self.cloudSelection isEqual:settings.cloudSelection] ||
+        ![settings.enabledPluginURLs containsObject:repository]) return;
+    NSString *message = [NSString stringWithFormat:
+        @"Le dépôt %@ demande à contacter %@ en HTTPS. Ce domaine peut recevoir les informations liées à ta recherche. Autorise-le seulement si tu lui fais confiance.",
+        row[@"detail"], host];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Autoriser ce domaine" message:message
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Autoriser pour cette session" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            if (![self.cloudSelection isEqual:settings.cloudSelection] ||
+                ![settings.enabledPluginURLs containsObject:repository]) return;
+            if (!settings.pluginHostPermissions) settings.pluginHostPermissions = [NSMutableDictionary dictionary];
+            NSSet *hosts = settings.pluginHostPermissions[repository] ?: [NSSet set];
+            settings.pluginHostPermissions[repository] = [hosts setByAddingObject:host];
+            [self loadPluginSources];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)addAddon {
@@ -799,7 +830,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     return self.rows.count + (self.status.length && (!self.rows.count ||
-        [self.mode isEqualToString:@"home"]) ? 1 : 0);
+        [self.mode isEqualToString:@"home"] || [self.mode isEqualToString:@"pluginStreams"]) ? 1 : 0);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)index {
@@ -833,6 +864,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                     self.cloudAddons = nil;
                     self.cloudPlugins = nil;
                     [self.enabledPluginURLs removeAllObjects];
+                    [self.pluginHostPermissions removeAllObjects];
                     self.cloudProgress = nil;
                     self.cloudProfile = nil;
                     self.cloudSelection = nil;
@@ -869,6 +901,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self showCloudProviders];
     } else if ([action isEqualToString:@"authorizePlugin"]) {
         [self authorizePlugin:row[@"plugin"]];
+    } else if ([action isEqualToString:@"authorizePluginHost"]) {
+        [self authorizePluginHost:row];
     } else if ([action isEqualToString:@"pluginSources"]) {
         [self loadPluginSources];
     } else if ([action isEqualToString:@"downloads"]) {
