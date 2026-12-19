@@ -97,6 +97,25 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 
 static NSString *const ProgressKey = @"NuvioLocalProgress";
 static NSString *const WatchedTitlesKey = @"NuvioManuallyWatchedTitles";
+static NSString *const LocalPluginsKey = @"NuvioLegacyPluginRepositories";
+static NSString *const DisabledAddonsKey = @"NuvioLegacyDisabledAddonURLs";
+static NSString *const SetupSeenKey = @"NuvioLegacySetupSeen";
+static NSString *const PreferredSubtitleLanguageKey = @"NuvioLegacyPreferredSubtitleLanguage";
+static NSString *const OpenSubtitlesManifest = @"https://opensubtitles-v3.strem.io/manifest.json";
+
+static NSString *PreferredSubtitleLanguage(void) {
+    NSString *configured = [NSUserDefaults.standardUserDefaults stringForKey:PreferredSubtitleLanguageKey];
+    if (configured.length) return configured;
+    return [NSLocale componentsFromLocaleIdentifier:NSLocale.preferredLanguages.firstObject ?: @"fr"][NSLocaleLanguageCode] ?: @"fr";
+}
+
+static NSString *SubtitleLanguageCode(NSString *source) {
+    NSString *code = [source.lowercaseString componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"-_"]].firstObject ?: @"";
+    NSDictionary *aliases = @{@"fra":@"fr", @"fre":@"fr", @"french":@"fr", @"eng":@"en", @"spa":@"es",
+        @"deu":@"de", @"ger":@"de", @"ita":@"it", @"por":@"pt", @"jpn":@"ja", @"ara":@"ar"};
+    return aliases[code] ?: code;
+}
 
 static NSString *WatchKey(NSDictionary *item) {
     return [NSString stringWithFormat:@"%@:%@", item[@"type"], item[@"id"]];
@@ -107,6 +126,7 @@ static NSString *WatchKey(NSDictionary *item) {
 #import "Subtitles.inc"
 #import "PlaybackStartup.inc"
 #import "PluginSources.inc"
+#import "TMDB.inc"
 #import "PlayerControls.inc"
 
 static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
@@ -211,6 +231,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray<NSDictionary *> *addons;
 @property (copy) NSArray<NSDictionary *> *cloudAddons;
 @property (copy) NSArray<NSDictionary *> *cloudPlugins;
+@property (copy) NSArray<NSDictionary *> *localPlugins;
+@property (strong) NSMutableSet<NSString *> *disabledAddonURLs;
 @property (strong) NSMutableSet<NSString *> *enabledPluginURLs;
 @property (strong) NSMutableDictionary<NSString *, NSSet<NSString *> *> *pluginHostPermissions;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
@@ -226,7 +248,13 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray<NSDictionary *> *seasons;
 @property (copy) void (^selectPlayerEpisode)(NSDictionary *episode);
 @property (copy) NSString *playingEpisodeID;
+@property (copy) void (^finishSetup)(void);
 @end
+
+static BOOL SameSourceSession(Screen *screen, Screen *settings) {
+    return screen && settings &&
+        (screen.cloudSelection == settings.cloudSelection || [screen.cloudSelection isEqual:settings.cloudSelection]);
+}
 
 @implementation Screen
 
@@ -419,15 +447,14 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         });
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        NSIndexSet *french = [tracks indexesOfObjectsPassingTest:^BOOL(NSDictionary *track, NSUInteger index, BOOL *stop) {
-            NSString *lang = [Text(track[@"language"]).lowercaseString componentsSeparatedByCharactersInSet:
-                [NSCharacterSet characterSetWithCharactersInString:@"-_"]].firstObject;
-            return [@[@"fr", @"fra", @"fre", @"french"] containsObject:lang ?: @""];
+        NSString *language = PreferredSubtitleLanguage();
+        NSIndexSet *preferred = [tracks indexesOfObjectsPassingTest:^BOOL(NSDictionary *track, NSUInteger index, BOOL *stop) {
+            return [SubtitleLanguageCode(Text(track[@"language"])) isEqual:language];
         }];
         NSMutableArray *ordered = [NSMutableArray arrayWithObject:@{@"name":@"Regarder sans sous-titres", @"action":@"playWithoutSubtitle"}];
-        [ordered addObjectsFromArray:[tracks objectsAtIndexes:french]];
+        [ordered addObjectsFromArray:[tracks objectsAtIndexes:preferred]];
         NSMutableArray *others = [tracks mutableCopy];
-        [others removeObjectsAtIndexes:french];
+        [others removeObjectsAtIndexes:preferred];
         [ordered addObjectsFromArray:others];
         if (ordered.count == 1) [ordered addObject:@{@"name":@"Aucun sous-titre proposé pour cette source."}];
         [screen updateRows:ordered status:nil];
@@ -516,37 +543,15 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 }
 
 - (void)reloadHome {
-    NSMutableArray *rows = [NSMutableArray arrayWithObject:@{@"name": @"Ouvrir une vidéo HTTPS",
-        @"detail": @"Lien direct MP4 ou HLS", @"action": @"video"}];
-    [rows addObject:@{@"name":@"Téléchargements", @"detail":@"Vidéos disponibles hors connexion", @"action":@"downloads"}];
-    [rows addObject:@{@"name":@"Trakt", @"detail":ReadTraktSession() ? @"Compte connecté" : @"Associer un compte",
-        @"action":@"trakt"}];
-    [rows addObject:@{@"name":@"Extensions et plugins Cloud",
-        @"detail": self.cloudProfile ? @"Voir les éléments du profil sélectionné" : @"Choisir un profil dans Bibliothèque",
-        @"action":@"cloudProviders"}];
-    [rows insertObject:@{@"name":@"Compte Nuvio", @"detail": AccountConnected() ? @"Appareil associé" : @"Associer cet iPad",
-                         @"action":@"account"} atIndex:0];
-    for (NSDictionary *addon in self.addons) {
-        for (id entry in List(addon[@"manifest"][@"catalogs"])) {
-            if (![entry isKindOfClass:NSDictionary.class] ||
-                ![Text(entry[@"type"]) isEqualToString:@"movie"] || !Text(entry[@"id"]).length) continue;
-            BOOL requiresInput = NO;
-            for (id extra in List(entry[@"extra"])) {
-                if ([extra isKindOfClass:NSDictionary.class] &&
-                    [extra[@"isRequired"] respondsToSelector:@selector(boolValue)] &&
-                    [extra[@"isRequired"] boolValue]) requiresInput = YES;
-            }
-            if (requiresInput || List(entry[@"extraRequired"]).count) continue;
-            NSString *name = Text(entry[@"name"]);
-            [rows addObject:@{@"name": name.length ? name : entry[@"id"], @"detail": addon[@"name"],
-                @"action": @"catalog", @"id": entry[@"id"], @"manifestURL": addon[@"url"]}];
-        }
-    }
-    for (NSDictionary *addon in self.addons) {
-        [rows addObject:@{@"name": addon[@"name"], @"detail": @"Extension installée",
-            @"action": @"addon", @"manifestURL": addon[@"url"]}];
-    }
-    [self updateRows:rows status:self.addons.count ? @"" : @"Appuie sur + pour ajouter une extension."];
+    NSArray *rows = @[
+        @{@"name":@"Compte Nuvio", @"detail":AccountConnected() ? @"Appareil associé" : @"Associer cet iPad", @"action":@"account"},
+        @{@"name":@"Trakt", @"detail":ReadTraktSession() ? @"Compte connecté" : @"Associer un compte", @"action":@"trakt"},
+        @{@"name":@"Extensions et plugins", @"detail":@"Ajouter, activer et désactiver les sources", @"action":@"cloudProviders"},
+        @{@"name":@"Configuration rapide", @"detail":@"Compte, catalogues et sous-titres", @"action":@"setup"},
+        @{@"name":@"Téléchargements", @"detail":@"Vidéos disponibles hors connexion", @"action":@"downloads"},
+        @{@"name":@"Ouvrir une vidéo HTTPS", @"detail":@"Lien direct MP4 ou HLS", @"action":@"video"}
+    ];
+    [self updateRows:rows status:nil];
 }
 
 - (void)notice:(NSString *)message {
@@ -596,9 +601,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [self reloadHome];
 }
 
-- (NSArray<NSDictionary *> *)playbackAddons {
-    NSMutableArray *addons = [self.addons mutableCopy];
-    NSMutableSet *urls = [NSMutableSet setWithArray:[self.addons valueForKey:@"url"]];
+- (NSArray<NSDictionary *> *)allAddons {
+    NSMutableArray *addons = [NSMutableArray arrayWithArray:self.addons ?: @[]];
+    NSMutableSet *urls = [NSMutableSet setWithArray:[self.addons valueForKey:@"url"] ?: @[]];
     for (NSDictionary *addon in self.cloudAddons) {
         if ([urls containsObject:addon[@"url"]]) continue;
         [addons addObject:addon];
@@ -607,36 +612,179 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     return addons;
 }
 
-- (void)showCloudProviders {
-    if (!self.cloudProfile) {
-        [self notice:@"Ouvre Bibliothèque et choisis ton profil Nuvio Cloud pour charger tes extensions."];
-        return;
+- (NSArray<NSDictionary *> *)playbackAddons {
+    NSMutableArray *active = [NSMutableArray array];
+    for (NSDictionary *addon in [self allAddons]) {
+        if (![self.disabledAddonURLs containsObject:addon[@"url"]]) [active addObject:addon];
     }
-    Screen *screen = [self openScreen:@"Extensions et plugins Cloud" mode:@"cloudProviders"];
-    NSMutableArray *rows = [NSMutableArray array];
-    for (NSDictionary *addon in self.cloudAddons) {
-        NSArray *resources = List(addon[@"manifest"][@"resources"]);
-        BOOL subtitles = NO;
-        for (id resource in resources) {
-            NSString *name = [resource isKindOfClass:NSDictionary.class] ? Text(resource[@"name"]) : Text(resource);
-            if ([@[@"subtitle", @"subtitles"] containsObject:name.lowercaseString]) subtitles = YES;
-        }
-        [rows addObject:@{@"name":addon[@"name"], @"detail":subtitles ? @"Extension · sous-titres" : @"Extension Cloud"}];
-    }
-    for (NSDictionary *plugin in self.cloudPlugins) {
-        BOOL enabled = [self.enabledPluginURLs containsObject:plugin[@"url"]];
-        [rows addObject:@{@"name":plugin[@"name"], @"detail":enabled ? @"Plugin autorisé pour cette session" : @"Plugin · toucher pour autoriser",
-            @"action":@"authorizePlugin", @"plugin":plugin}];
-    }
-    screen.settings = self;
-    screen.cloudSelection = self.cloudSelection;
-    [screen updateRows:rows status:@"Aucun élément Cloud chargé pour ce profil."];
+    return active;
 }
 
-- (void)authorizePlugin:(NSDictionary *)plugin {
+- (NSArray<NSDictionary *> *)allPlugins {
+    NSMutableArray *plugins = [NSMutableArray arrayWithArray:self.localPlugins ?: @[]];
+    NSMutableSet *urls = [NSMutableSet setWithArray:[self.localPlugins valueForKey:@"url"] ?: @[]];
+    for (NSDictionary *plugin in self.cloudPlugins) {
+        if ([urls containsObject:plugin[@"url"]]) continue;
+        [plugins addObject:plugin];
+        [urls addObject:plugin[@"url"]];
+    }
+    return plugins;
+}
+
+- (void)reloadSourcesSettings {
+    Screen *settings = self.settings;
+    NSMutableArray *rows = [NSMutableArray arrayWithArray:@[
+        @{@"name":@"Ajouter une extension", @"detail":@"Adresse du manifeste Stremio", @"action":@"addAddon"},
+        @{@"name":@"Ajouter un dépôt de plugins", @"detail":@"Adresse du manifeste Nuvio", @"action":@"addPlugin"}
+    ]];
+    NSArray *localAddons = [settings.addons valueForKey:@"url"];
+    for (NSDictionary *addon in [settings allAddons]) {
+        NSString *url = addon[@"url"];
+        BOOL local = [localAddons containsObject:url];
+        BOOL enabled = ![settings.disabledAddonURLs containsObject:url];
+        NSString *detail = [NSString stringWithFormat:@"Extension %@ · %@", local ? @"sur cet iPad" : @"Cloud",
+            enabled ? @"active" : @"désactivée"];
+        [rows addObject:@{@"name":addon[@"name"], @"detail":detail, @"action":@"addon", @"manifestURL":url, @"local":@(local)}];
+    }
+    NSArray *localPlugins = [settings.localPlugins valueForKey:@"url"];
+    for (NSDictionary *plugin in [settings allPlugins]) {
+        BOOL enabled = [settings.enabledPluginURLs containsObject:plugin[@"url"]];
+        BOOL local = [localPlugins containsObject:plugin[@"url"]];
+        NSString *detail = [NSString stringWithFormat:@"Plugin %@ · %@", local ? @"sur cet iPad" : @"Cloud",
+            enabled ? @"autorisé pour cette session" : @"désactivé"];
+        [rows addObject:@{@"name":plugin[@"name"], @"detail":detail, @"local":@(local),
+            @"action":@"authorizePlugin", @"plugin":plugin}];
+    }
+    [self updateRows:rows status:nil];
+}
+
+- (void)showSourcesSettings {
+    Screen *screen = [self openScreen:@"Extensions et plugins" mode:@"sourcesSettings"];
+    screen.settings = self.settings ?: self;
+    screen.cloudSelection = screen.settings.cloudSelection;
+    [screen reloadSourcesSettings];
+}
+
+- (void)reloadSetup {
+    NSString *language = PreferredSubtitleLanguage();
+    NSString *languageName = [[NSLocale localeWithLocaleIdentifier:@"fr"] localizedStringForLanguageCode:language] ?: language;
+    BOOL hasSubtitles = NO;
+    for (NSDictionary *addon in [self.settings playbackAddons]) {
+        if ([addon[@"url"] isEqual:OpenSubtitlesManifest]) { hasSubtitles = YES; break; }
+    }
+    NSMutableArray *rows = [NSMutableArray arrayWithArray:@[
+        @{@"name":@"Compte Nuvio", @"detail":@"Retrouve tes profils, ta bibliothèque et ta progression.", @"action":@"setupAccount"},
+        @{@"name":@"Langue des sous-titres", @"detail":languageName.capitalizedString, @"action":@"subtitleLanguage"},
+        @{@"name":hasSubtitles ? @"OpenSubtitles v3 est actif" : @"Ajouter OpenSubtitles v3",
+          @"detail":[NSString stringWithFormat:@"Sous-titres multilingues · %@ en priorité", languageName],
+          @"action":hasSubtitles ? @"cloudProviders" : @"setupSubtitles"},
+        @{@"name":@"Extensions et plugins", @"detail":@"Ajoute tes sources ou retrouve celles de ton profil.", @"action":@"cloudProviders"},
+        @{@"name":@"Créer un Client ID Trakt", @"detail":@"Facultatif · puis associe Trakt dans Paramètres.", @"action":@"traktApplications"},
+        @{@"name":@"Configurer TMDB", @"detail":TMDBToken().length ? @"Jeton enregistré sur cet iPad" :
+          @"Facultatif · identifie les titres pour les plugins", @"action":@"setupTMDB"}
+    ]];
+    if (self.finishSetup) [rows addObject:@{@"name":@"Continuer vers l’accueil", @"action":@"finishSetup"}];
+    [self updateRows:rows status:nil];
+}
+
+- (Screen *)setupScreen {
+    Screen *screen = [self makeScreen:@"Configuration rapide" mode:@"setup"];
+    screen.settings = self;
+    return screen;
+}
+
+- (void)configureNuvio {
+    Screen *settings = self.settings ?: self;
+    if (AccountConnected()) {
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Compte Nuvio"
+            message:@"Cet iPad est associé à ton compte. Tu peux choisir un profil dans Bibliothèque." preferredStyle:UIAlertControllerStyleAlert];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) != errSecSuccess) return;
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
+            settings.cloudAddons = nil;
+            settings.cloudPlugins = nil;
+            [settings.enabledPluginURLs removeAllObjects];
+            [settings.pluginHostPermissions removeAllObjects];
+            settings.cloudProgress = nil;
+            settings.cloudProfile = nil;
+            settings.cloudSelection = nil;
+            [settings reloadHome];
+            if ([self.mode isEqual:@"setup"]) [self reloadSetup];
+        }]];
+        [self presentViewController:sheet animated:YES completion:nil];
+    } else if (!Text([NSBundle.mainBundle objectForInfoDictionaryKey:@"NuvioPublishableKey"]).length) {
+        [self notice:@"La connexion au service officiel nécessite sa clé publique dans cette compilation."];
+    } else {
+        self.deviceLink.cancelled = YES;
+        self.deviceLink = [DeviceLink new];
+        self.deviceLink.screen = self;
+        __weak Screen *weakSelf = self;
+        __weak Screen *weakSettings = settings;
+        self.deviceLink.finished = ^(NSString *message) {
+            [weakSettings reloadHome];
+            if ([weakSelf.mode isEqual:@"setup"]) [weakSelf reloadSetup];
+            [weakSelf notice:message];
+        };
+        [self.deviceLink start];
+    }
+}
+
+- (void)configureTMDB {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"The Movie Database (TMDB)"
+        message:@"Crée un jeton de lecture API dans ton compte TMDB. Nuvio l’utilise pour associer les identifiants IMDb et TMDB."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.secureTextEntry = YES;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.placeholder = @"Jeton d’accès en lecture API";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Ouvrir les réglages TMDB" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [UIApplication.sharedApplication openURL:HTTPS(@"https://www.themoviedb.org/settings/api") options:@{} completionHandler:nil];
+        }]];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Enregistrer le jeton" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            NSString *token = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            BOOL valid = token.length && [token rangeOfString:@"^[A-Za-z0-9._-]{20,2048}$" options:NSRegularExpressionSearch].location != NSNotFound;
+            if (valid && StoreTMDBToken(token)) [self reloadSetup];
+            else dispatch_async(dispatch_get_main_queue(), ^{ [self notice:@"Vérifie le jeton de lecture API indiqué par TMDB."]; });
+        }]];
+    if (TMDBToken().length) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"Retirer le jeton" style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *action) {
+                if (SecItemDelete((__bridge CFDictionaryRef)TMDBTokenQuery()) == errSecSuccess) [self reloadSetup];
+            }]];
+    }
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)selectSubtitleLanguage {
+    NSDictionary *names = @{@"fr":@"Français", @"en":@"Anglais", @"es":@"Espagnol", @"de":@"Allemand",
+        @"it":@"Italien", @"pt":@"Portugais", @"ja":@"Japonais", @"ar":@"Arabe"};
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Langue des sous-titres" message:nil
+        preferredStyle:UIAlertControllerStyleAlert];
+    NSArray *options = @[@"", @"fr", @"en", @"es", @"de", @"it", @"pt", @"ja", @"ar"];
+    for (NSString *code in options) {
+        [alert addAction:[UIAlertAction actionWithTitle:names[code] ?: @"Langue de l’iPad" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+                if (code.length) [defaults setObject:code forKey:PreferredSubtitleLanguageKey];
+                else [defaults removeObjectForKey:PreferredSubtitleLanguageKey];
+                [self reloadSetup];
+            }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)authorizePlugin:(NSDictionary *)plugin local:(BOOL)local {
     Screen *settings = self.settings;
     NSString *url = Text(plugin[@"url"]);
-    if (!url.length || ![self.cloudSelection isEqual:settings.cloudSelection]) return;
+    if (!url.length || !SameSourceSession(self, settings)) return;
     BOOL enabled = [settings.enabledPluginURLs containsObject:url];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:plugin[@"name"]
         message:enabled ? @"Ce dépôt peut proposer des sources et des sous-titres." :
@@ -645,27 +793,35 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:enabled ? @"Désactiver" : @"Autoriser pour cette session"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            if (![self.cloudSelection isEqual:settings.cloudSelection]) return;
+            if (!SameSourceSession(self, settings)) return;
             if (enabled) {
                 [settings.enabledPluginURLs removeObject:url];
                 [settings.pluginHostPermissions removeObjectForKey:url];
             }
-            else [settings.enabledPluginURLs addObject:url];
-            NSMutableArray *rows = [self.rows mutableCopy];
-            for (NSUInteger i = 0; i < rows.count; i++) {
-                NSDictionary *row = rows[i];
-                if (![row[@"plugin"][@"url"] isEqual:url]) continue;
-                NSMutableDictionary *updated = [row mutableCopy];
-                updated[@"detail"] = enabled ? @"Plugin · toucher pour autoriser" : @"Plugin autorisé pour cette session";
-                rows[i] = updated;
+            else {
+                if (!settings.enabledPluginURLs) settings.enabledPluginURLs = [NSMutableSet set];
+                [settings.enabledPluginURLs addObject:url];
             }
-            [self updateRows:rows status:nil];
+            [self reloadSourcesSettings];
         }]];
+    if (local) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"Retirer de cet iPad" style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *action) {
+                if (!SameSourceSession(self, settings)) return;
+                NSMutableArray *plugins = [settings.localPlugins mutableCopy];
+                [plugins removeObject:plugin];
+                settings.localPlugins = plugins;
+                [settings.enabledPluginURLs removeObject:url];
+                [settings.pluginHostPermissions removeObjectForKey:url];
+                [NSUserDefaults.standardUserDefaults setObject:plugins forKey:LocalPluginsKey];
+                [self reloadSourcesSettings];
+            }]];
+    }
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)renderSources {
-    if (self.cloudSelection.length && ![self.cloudSelection isEqual:self.settings.cloudSelection]) {
+    if (!SameSourceSession(self, self.settings)) {
         [self updateRows:@[] status:@"Le profil Cloud a changé."];
         return;
     }
@@ -680,7 +836,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
             if (row[@"url"]) [seen addObject:row[@"url"]];
         }
     }
-    if (self.settings.enabledPluginURLs.count && PluginTMDB(self.media).length) {
+    if (self.settings.enabledPluginURLs.count) {
         [rows addObject:@{@"name":@"Relancer la recherche des plugins", @"action":@"pluginSources"}];
     }
     NSMutableArray *statuses = [NSMutableArray array];
@@ -691,17 +847,46 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 
 - (void)loadPluginSources {
     Screen *settings = self.settings;
-    if (![self.cloudSelection isEqual:settings.cloudSelection]) return;
-    NSString *tmdb = PluginTMDB(self.media);
-    if (!tmdb.length) { [self notice:@"Le titre n’a pas d’identifiant TMDB utilisable par les plugins."]; return; }
+    if (!SameSourceSession(self, settings)) return;
     NSMutableArray *repositories = [NSMutableArray array];
-    for (NSDictionary *plugin in settings.cloudPlugins) {
+    for (NSDictionary *plugin in [settings allPlugins]) {
         if ([settings.enabledPluginURLs containsObject:plugin[@"url"]]) [repositories addObject:plugin];
     }
-    if (!repositories.count) { [self notice:@"Autorise un dépôt dans Paramètres → Extensions et plugins Cloud."]; return; }
+    if (!repositories.count) { [self notice:@"Autorise un dépôt dans Paramètres → Extensions et plugins."]; return; }
     BOOL series = [self.resourceType isEqual:@"series"];
     if (series && (!self.seasonNumber || !self.episodeNumber)) {
         [self notice:@"Choisis un épisode depuis la fiche de la série."];
+        return;
+    }
+    NSString *tmdb = PluginTMDB(self.media);
+    if (!tmdb.length) {
+        NSString *identifier = Text(self.media[@"id"]);
+        NSString *token = TMDBToken();
+        if (!token.length || [identifier rangeOfString:@"^tt[0-9]{7,10}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+            self.pluginSourceStatus = token.length ? @"Ce titre n’a pas d’identifiant utilisable par les plugins." :
+                @"Identifiant TMDB manquant · configure TMDB pour rechercher via les plugins.";
+            [self renderSources];
+            return;
+        }
+        NSString *lookup = NSUUID.UUID.UUIDString;
+        self.pluginSearchID = lookup;
+        self.pluginSourceStatus = @"Recherche de l’identifiant TMDB…";
+        [self renderSources];
+        __weak Screen *weakSelf = self;
+        FindTMDBID(identifier, self.resourceType, token, ^(NSString *result, NSInteger status) {
+            Screen *active = weakSelf;
+            if (![active.pluginSearchID isEqual:lookup] || !SameSourceSession(active, settings)) return;
+            if (result.length) {
+                NSMutableDictionary *media = [active.media mutableCopy];
+                media[@"tmdbId"] = result;
+                active.media = media;
+                [active loadPluginSources];
+            } else {
+                active.pluginSourceStatus = status == 401 ? @"Jeton de lecture TMDB refusé." :
+                    @"Aucune correspondance TMDB disponible pour les plugins.";
+                [active renderSources];
+            }
+        });
         return;
     }
     self.pluginSourceRows = nil;
@@ -719,7 +904,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 Screen *active = weakScreen;
                 if (![active.pluginSearchID isEqual:searchID]) return;
-                if (![active.cloudSelection isEqual:settings.cloudSelection]) {
+                if (!SameSourceSession(active, settings)) {
                     active.pluginSearchID = nil;
                     [active updateRows:@[] status:@"Le profil Cloud a changé."];
                     return;
@@ -736,7 +921,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     Screen *settings = self.settings;
     NSString *repository = row[@"pluginURL"];
     NSString *host = row[@"name"];
-    if (![self.cloudSelection isEqual:settings.cloudSelection] ||
+    if (!SameSourceSession(self, settings) ||
         ![settings.enabledPluginURLs containsObject:repository]) return;
     NSString *message = [NSString stringWithFormat:
         @"Le dépôt %@ demande à contacter %@ en HTTPS. Ce domaine peut recevoir les informations liées à ta recherche. Autorise-le seulement si tu lui fais confiance.",
@@ -746,7 +931,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Autoriser pour cette session" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
-            if (![self.cloudSelection isEqual:settings.cloudSelection] ||
+            if (!SameSourceSession(self, settings) ||
                 ![settings.enabledPluginURLs containsObject:repository]) return;
             if (!settings.pluginHostPermissions) settings.pluginHostPermissions = [NSMutableDictionary dictionary];
             NSSet *hosts = settings.pluginHostPermissions[repository] ?: [NSSet set];
@@ -756,28 +941,58 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)addAddon {
-    [self askURL:@"Ajouter une extension Stremio" placeholder:@"https://… ou stremio://…" addon:YES submit:^(NSURL *url) {
-        if (![url.lastPathComponent isEqualToString:@"manifest.json"]) {
-            [self notice:@"L’adresse de l’extension doit se terminer par /manifest.json."];
+- (void)installAddon:(NSURL *)url {
+    if (![url.lastPathComponent isEqualToString:@"manifest.json"]) {
+        [self notice:@"L’adresse de l’extension doit se terminer par /manifest.json."];
+        return;
+    }
+    Screen *settings = self.settings ?: self;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    GetJSON(url, ^(NSDictionary *manifest) {
+        self.navigationItem.rightBarButtonItem.enabled = YES;
+        NSDictionary *addon = AddonFromManifest(url, manifest);
+        if (!addon) {
+            if (self.view.window) [self notice:@"Impossible de lire le manifeste de l’extension."];
             return;
         }
-        self.navigationItem.rightBarButtonItem.enabled = NO;
-        GetJSON(url, ^(NSDictionary *manifest) {
-            self.navigationItem.rightBarButtonItem.enabled = YES;
-            NSDictionary *addon = AddonFromManifest(url, manifest);
-            if (!addon) {
-                [self notice:@"Impossible de lire le manifeste de l’extension."];
-                return;
-            }
-            NSMutableArray *addons = [self.addons mutableCopy];
-            for (NSDictionary *addon in self.addons) {
-                if ([addon[@"url"] isEqual:url.absoluteString]) [addons removeObject:addon];
-            }
-            [addons addObject:addon];
-            self.addons = addons;
-            [self saveAddons];
-        });
+        NSMutableArray *addons = [NSMutableArray array];
+        for (NSDictionary *existing in settings.addons) {
+            if (![existing[@"url"] isEqual:url.absoluteString]) [addons addObject:existing];
+        }
+        [addons addObject:addon];
+        settings.addons = addons;
+        [settings.disabledAddonURLs removeObject:url.absoluteString];
+        [NSUserDefaults.standardUserDefaults setObject:settings.disabledAddonURLs.allObjects forKey:DisabledAddonsKey];
+        [settings saveAddons];
+        if ([self.mode isEqual:@"sourcesSettings"]) [self reloadSourcesSettings];
+        if ([self.mode isEqual:@"setup"]) [self reloadSetup];
+    }];
+}
+
+- (void)addAddon {
+    [self askURL:@"Ajouter une extension Stremio" placeholder:@"https://… ou stremio://…" addon:YES
+        submit:^(NSURL *url) { [self installAddon:url]; }];
+}
+
+- (void)addPlugin {
+    [self askURL:@"Ajouter un dépôt de plugins" placeholder:@"https://…/manifest.json" addon:NO submit:^(NSURL *input) {
+        NSURL *url = AddonManifestURL(input.absoluteString);
+        if (!url || url.fragment) {
+            [self notice:@"Entre l’adresse du manifeste HTTPS du dépôt."];
+            return;
+        }
+        Screen *settings = self.settings;
+        if (!SameSourceSession(self, settings)) return;
+        for (NSDictionary *repository in [settings allPlugins]) {
+            if (![repository[@"url"] isEqual:url.absoluteString]) continue;
+            [self notice:@"Ce dépôt est déjà présent."];
+            return;
+        }
+        NSMutableArray *plugins = [NSMutableArray arrayWithArray:settings.localPlugins ?: @[]];
+        [plugins addObject:@{@"name":url.host, @"url":url.absoluteString}];
+        settings.localPlugins = plugins;
+        [NSUserDefaults.standardUserDefaults setObject:plugins forKey:LocalPluginsKey];
+        [self reloadSourcesSettings];
     }];
 }
 
@@ -941,6 +1156,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 }
 
 - (void)openStreams:(NSDictionary *)row {
+    if (!SameSourceSession(self, self.settings)) {
+        [self notice:@"Le profil a changé. Ouvre à nouveau la fiche du titre."];
+        return;
+    }
     Screen *screen = [self makeScreen:@"Sources" mode:@"streams"];
     UINavigationController *navigation = self.navigationController;
     NSMutableArray<UIViewController *> *pages = [navigation.viewControllers mutableCopy];
@@ -962,7 +1181,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         screen.title = [NSString stringWithFormat:@"Sources · S%@ E%@", screen.seasonNumber, screen.episodeNumber];
     }
     screen.addonSourceStatus = @"Recherche des extensions…";
-    if (screen.settings.enabledPluginURLs.count && PluginTMDB(screen.media).length) [screen loadPluginSources];
+    if (screen.settings.enabledPluginURLs.count) [screen loadPluginSources];
     else [screen renderSources];
     dispatch_group_t group = dispatch_group_create();
     NSMutableArray *rows = [NSMutableArray array];
@@ -1034,37 +1253,14 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index {
     [table deselectRowAtIndexPath:index animated:YES];
     if (index.row >= self.rows.count) return;
+    if ([@[@"streams", @"subtitles"] containsObject:self.mode ?: @""] && !SameSourceSession(self, self.settings)) {
+        [self notice:@"Le profil a changé. Ouvre à nouveau la fiche du titre."];
+        return;
+    }
     NSDictionary *row = self.rows[index.row];
     NSString *action = row[@"action"];
     if ([action isEqualToString:@"account"]) {
-        if (AccountConnected()) {
-            UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Compte Nuvio"
-                message:@"Cet iPad est associé à ton compte." preferredStyle:UIAlertControllerStyleAlert];
-            [sheet addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
-            [sheet addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-                if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) == errSecSuccess) {
-                    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
-                    self.cloudAddons = nil;
-                    self.cloudPlugins = nil;
-                    [self.enabledPluginURLs removeAllObjects];
-                    [self.pluginHostPermissions removeAllObjects];
-                    self.cloudProgress = nil;
-                    self.cloudProfile = nil;
-                    self.cloudSelection = nil;
-                    [self reloadHome];
-                }
-            }]];
-            [self presentViewController:sheet animated:YES completion:nil];
-        } else if (!Text([NSBundle.mainBundle objectForInfoDictionaryKey:@"NuvioPublishableKey"]).length) {
-            [self notice:@"La connexion au service officiel nécessite sa clé publique dans cette compilation."];
-        } else {
-            self.deviceLink.cancelled = YES;
-            self.deviceLink = [DeviceLink new];
-            self.deviceLink.screen = self;
-            __weak Screen *weakSelf = self;
-            self.deviceLink.finished = ^(NSString *message) { [weakSelf reloadHome]; [weakSelf notice:message]; };
-            [self.deviceLink start];
-        }
+        [self configureNuvio];
     } else if ([action isEqualToString:@"cloudBookmark"]) {
         [self saveToCloud:row[@"item"]];
     } else if ([action isEqualToString:@"bookmark"]) {
@@ -1099,9 +1295,31 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     } else if ([action isEqualToString:@"trakt"]) {
         [self configureTrakt];
     } else if ([action isEqualToString:@"cloudProviders"]) {
-        [self showCloudProviders];
+        [self showSourcesSettings];
+    } else if ([action isEqualToString:@"addAddon"]) {
+        [self addAddon];
+    } else if ([action isEqualToString:@"addPlugin"]) {
+        [self addPlugin];
+    } else if ([action isEqualToString:@"setup"]) {
+        Screen *setup = [self setupScreen];
+        [self.navigationController pushViewController:setup animated:YES];
+        [setup reloadSetup];
+    } else if ([action isEqualToString:@"setupAccount"]) {
+        [self configureNuvio];
+    } else if ([action isEqualToString:@"setupSubtitles"]) {
+        [self installAddon:HTTPS(OpenSubtitlesManifest)];
+    } else if ([action isEqualToString:@"subtitleLanguage"]) {
+        [self selectSubtitleLanguage];
+    } else if ([action isEqualToString:@"setupTMDB"]) {
+        [self configureTMDB];
+    } else if ([action isEqualToString:@"traktApplications"]) {
+        [UIApplication.sharedApplication openURL:HTTPS(@"https://trakt.tv/oauth/applications") options:@{} completionHandler:^(BOOL success) {
+            if (!success) [self notice:@"Impossible d’ouvrir la page des applications Trakt."];
+        }];
+    } else if ([action isEqualToString:@"finishSetup"]) {
+        if (self.finishSetup) self.finishSetup();
     } else if ([action isEqualToString:@"authorizePlugin"]) {
-        [self authorizePlugin:row[@"plugin"]];
+        [self authorizePlugin:row[@"plugin"] local:[row[@"local"] boolValue]];
     } else if ([action isEqualToString:@"authorizePluginHost"]) {
         [self authorizePluginHost:row];
     } else if ([action isEqualToString:@"pluginSources"]) {
@@ -1135,18 +1353,34 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         self.videoID = row[@"videoID"];
         [self play:OfflineFile(row[@"file"], NO)];
     } else if ([action isEqualToString:@"addon"]) {
+        Screen *settings = self.settings;
+        if (!SameSourceSession(self, settings)) return;
+        NSString *url = row[@"manifestURL"];
+        BOOL disabled = [settings.disabledAddonURLs containsObject:url];
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:row[@"name"]
-            message:nil preferredStyle:UIAlertControllerStyleAlert];
+            message:@"Le réglage s’applique à cet iPad." preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Retirer" style:UIAlertActionStyleDestructive
+        [alert addAction:[UIAlertAction actionWithTitle:disabled ? @"Activer" : @"Désactiver" style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *item) {
-                NSMutableArray *addons = [self.addons mutableCopy];
-                for (NSDictionary *addon in self.addons) {
-                    if ([addon[@"url"] isEqual:row[@"manifestURL"]]) [addons removeObject:addon];
-                }
-                self.addons = addons;
-                [self saveAddons];
+                if (!SameSourceSession(self, settings)) return;
+                if (disabled) [settings.disabledAddonURLs removeObject:url];
+                else [settings.disabledAddonURLs addObject:url];
+                [NSUserDefaults.standardUserDefaults setObject:settings.disabledAddonURLs.allObjects forKey:DisabledAddonsKey];
+                [self reloadSourcesSettings];
             }]];
+        if ([row[@"local"] boolValue]) {
+            [alert addAction:[UIAlertAction actionWithTitle:@"Retirer de cet iPad" style:UIAlertActionStyleDestructive
+                handler:^(UIAlertAction *item) {
+                    if (!SameSourceSession(self, settings)) return;
+                    NSMutableArray *addons = [NSMutableArray array];
+                    for (NSDictionary *addon in settings.addons) {
+                        if (![addon[@"url"] isEqual:url]) [addons addObject:addon];
+                    }
+                    settings.addons = addons;
+                    [settings saveAddons];
+                    [self reloadSourcesSettings];
+                }]];
+        }
         [self presentViewController:alert animated:YES completion:nil];
     }
 }
@@ -1179,6 +1413,17 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [addons addObject:addon];
     }
     home.addons = addons;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    home.disabledAddonURLs = [NSMutableSet set];
+    for (id value in List([defaults objectForKey:DisabledAddonsKey])) {
+        if (HTTPS(Text(value))) [home.disabledAddonURLs addObject:value];
+    }
+    NSMutableArray *plugins = [NSMutableArray array];
+    for (id entry in List([defaults objectForKey:LocalPluginsKey])) {
+        if (![entry isKindOfClass:NSDictionary.class] || !HTTPS(Text(entry[@"url"])) || !Text(entry[@"name"]).length) continue;
+        [plugins addObject:entry];
+    }
+    home.localPlugins = plugins;
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.window.rootViewController = MakeNavigation(home);
     [self.window makeKeyAndVisible];

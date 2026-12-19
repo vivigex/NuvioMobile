@@ -1035,6 +1035,20 @@ static UIViewController *MakeNavigation(Screen *settings) {
         __weak BrowseTabs *weakRoot = root;
         browse.finishStartupProfile = ^{ [weakRoot showPage:0]; };
         [root showPage:2];
+    } else if (![NSUserDefaults.standardUserDefaults boolForKey:SetupSeenKey] &&
+               !settings.addons.count && !settings.localPlugins.count) {
+        UINavigationController *navigation = pages[3];
+        Screen *setup = [settings setupScreen];
+        __weak BrowseTabs *weakRoot = root;
+        __weak UINavigationController *weakNavigation = navigation;
+        setup.finishSetup = ^{
+            [weakNavigation popToRootViewControllerAnimated:NO];
+            [weakRoot showPage:0];
+        };
+        [setup reloadSetup];
+        [navigation pushViewController:setup animated:NO];
+        [root showPage:3];
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:SetupSeenKey];
     }
     return root;
 }
