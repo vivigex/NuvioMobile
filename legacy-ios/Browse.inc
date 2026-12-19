@@ -332,6 +332,7 @@ static NSArray *Titles(id entries, NSString *type) {
     self.settings.cloudLibrary = nil;
     self.settings.pendingCloudLibraryKeys = nil;
     self.settings.cloudLibraryRevision++;
+    [self.settings resetCloudWatched];
     self.settings.cloudProfile = profile[@"profile_index"];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -1015,6 +1016,8 @@ static NSArray *Titles(id entries, NSString *type) {
         [rows addObject:@{@"name":@"Avis du public", @"detail":@"The Movie Database", @"action":@"titleReviews"}];
         [screen updateRows:rows status:nil];
         [screen updateCloudLibraryButton];
+        [screen.settings refreshCloudWatched];
+        [screen updateCloudWatchedButton];
     });
 }
 @end

@@ -97,6 +97,7 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 
 static NSString *const ProgressKey = @"NuvioLocalProgress";
 static NSString *const CloudLibraryDidUpdate = @"NuvioCloudLibraryDidUpdate";
+static NSString *const CloudWatchedDidUpdate = @"NuvioCloudWatchedDidUpdate";
 static NSString *const WatchedTitlesKey = @"NuvioManuallyWatchedTitles";
 static NSString *const LocalPluginsKey = @"NuvioLegacyPluginRepositories";
 static NSString *const DisabledAddonsKey = @"NuvioLegacyDisabledAddonURLs";
@@ -121,6 +122,16 @@ static NSString *SubtitleLanguageCode(NSString *source) {
 static NSString *WatchKey(NSDictionary *item) {
     return [NSString stringWithFormat:@"%@:%@", item[@"type"], item[@"id"]];
 }
+
+static NSString *NuvioSyncOrigin(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *origin = [defaults stringForKey:@"NuvioSyncClientID"];
+    if (!origin.length) {
+        origin = NSUUID.UUID.UUIDString;
+        [defaults setObject:origin forKey:@"NuvioSyncClientID"];
+    }
+    return origin;
+}
 #import "Account.inc"
 #import "Downloads.inc"
 #import "Trakt.inc"
@@ -129,6 +140,7 @@ static NSString *WatchKey(NSDictionary *item) {
 #import "PluginSources.inc"
 #import "TMDB.inc"
 #import "ResumeHistory.inc"
+#import "WatchedSelection.inc"
 #import "PlayerControls.inc"
 
 static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
@@ -149,14 +161,21 @@ static NSURL *TitleMetadataURL(NSDictionary *item, NSArray *addons) {
 
 static NSArray<NSDictionary *> *SeasonRows(NSDictionary *metadata) {
     NSMutableDictionary<NSNumber *, NSMutableArray *> *seasons = [NSMutableDictionary dictionary];
+    NSISO8601DateFormatter *releaseFormatter = [NSISO8601DateFormatter new];
+    NSISO8601DateFormatter *fractionalReleaseFormatter = [NSISO8601DateFormatter new];
+    fractionalReleaseFormatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    NSDate *now = NSDate.date;
     for (id video in List(metadata[@"videos"])) {
         if (![video isKindOfClass:NSDictionary.class] || !Text(video[@"id"]).length) continue;
         NSNumber *season = [video[@"season"] isKindOfClass:NSNumber.class] ? video[@"season"] : @0;
         NSNumber *episode = [video[@"episode"] isKindOfClass:NSNumber.class] ? video[@"episode"] : nil;
         if (!seasons[season]) seasons[season] = [NSMutableArray array];
         NSString *name = [NSString stringWithFormat:@"Épisode %@  %@", episode ?: @"–", Text(video[@"title"])];
+        NSString *released = Text(video[@"released"]);
+        NSDate *release = released.length ? [releaseFormatter dateFromString:released] ?: [fractionalReleaseFormatter dateFromString:released] : nil;
+        BOOL unreleased = release && [release compare:now] == NSOrderedDescending;
         [seasons[season] addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series",
-            @"season":season, @"episode":episode ?: NSNull.null}];
+            @"season":season, @"episode":episode ?: NSNull.null, @"unreleased":@(unreleased)}];
     }
     NSMutableArray *rows = [NSMutableArray array];
     for (NSNumber *season in [seasons.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
@@ -238,6 +257,11 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray<NSDictionary *> *cloudLibrary;
 @property (strong) NSMutableSet<NSString *> *pendingCloudLibraryKeys;
 @property NSUInteger cloudLibraryRevision;
+@property (copy) NSDictionary<NSString *, NSDictionary *> *cloudWatched;
+@property (copy) NSString *watchedSnapshotRequest;
+@property (strong) NSDate *watchedSnapshotDate;
+@property NSUInteger cloudWatchedRevision;
+@property BOOL syncingWatched;
 @property (copy) NSNumber *cloudProfile;
 @property (copy) NSString *cloudSelection;
 @property (weak) Screen *settings;
@@ -526,12 +550,6 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     [settings.pendingCloudLibraryKeys addObject:key];
     [self updateCloudLibraryButton];
     BOOL removing = [self cloudLibraryContains:item];
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *origin = [defaults stringForKey:@"NuvioSyncClientID"];
-    if (!origin.length) {
-        origin = NSUUID.UUID.UUIDString;
-        [defaults setObject:origin forKey:@"NuvioSyncClientID"];
-    }
     NSMutableDictionary *entry = [@{@"content_id":item[@"id"], @"content_type":item[@"type"], @"name":item[@"name"],
         @"added_at":@((long long)(NSDate.date.timeIntervalSince1970 * 1000))} mutableCopy];
     for (NSString *key in @[@"poster", @"background", @"description"]) {
@@ -542,7 +560,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     NSDictionary *identity = @{@"content_id":item[@"id"], @"content_type":item[@"type"]};
     ProfileRequest(removing ? @"sync_delete_library_items" : @"sync_push_library_items",
         @{@"p_profile_id":settings.cloudProfile, (removing ? @"p_keys" : @"p_items") : @[(removing ? identity : entry)],
-          @"p_origin_client_id":origin}, ^(id result) {
+          @"p_origin_client_id":NuvioSyncOrigin()}, ^(id result) {
         if (![selection isEqual:settings.cloudSelection]) return;
         [settings.pendingCloudLibraryKeys removeObject:key];
         if (result) {
@@ -559,11 +577,189 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     });
 }
 
+- (void)resetCloudWatched {
+    self.cloudWatched = nil;
+    self.watchedSnapshotRequest = nil;
+    self.watchedSnapshotDate = nil;
+    self.syncingWatched = NO;
+    self.cloudWatchedRevision++;
+}
+
+- (void)loadCloudWatchedPage:(NSUInteger)page items:(NSMutableDictionary *)items request:(NSString *)request
+    revision:(NSUInteger)revision {
+    NSNumber *profile = self.cloudProfile;
+    ProfileRequest(@"sync_pull_watched_items", @{@"p_profile_id":profile, @"p_page":@(page), @"p_page_size":@100}, ^(id result) {
+        if (![self.watchedSnapshotRequest isEqual:request]) return;
+        if (revision != self.cloudWatchedRevision) {
+            self.watchedSnapshotRequest = nil;
+            self.watchedSnapshotDate = nil;
+            [self refreshCloudWatched];
+            return;
+        }
+        if ([result isKindOfClass:NSArray.class]) {
+            for (id row in result) {
+                if (![row isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *entry = WatchedEntry(Text(row[@"content_id"]), Text(row[@"content_type"]),
+                    Text(row[@"title"]), row[@"season"], row[@"episode"]);
+                if (entry) items[WatchedEntryKey(entry)] = entry;
+            }
+            if ([result count] == 100) {
+                [self loadCloudWatchedPage:page + 1 items:items request:request revision:revision];
+                return;
+            }
+            self.cloudWatched = items;
+            self.watchedSnapshotDate = NSDate.date;
+        }
+        self.watchedSnapshotRequest = nil;
+        [NSNotificationCenter.defaultCenter postNotificationName:CloudWatchedDidUpdate object:self];
+    });
+}
+
+- (void)refreshCloudWatched {
+    if (!self.cloudProfile || !AccountConnected() || self.watchedSnapshotRequest || self.syncingWatched) return;
+    if (self.watchedSnapshotDate && [NSDate.date timeIntervalSinceDate:self.watchedSnapshotDate] < 60) return;
+    self.watchedSnapshotRequest = NSUUID.UUID.UUIDString;
+    [self loadCloudWatchedPage:1 items:[NSMutableDictionary dictionary] request:self.watchedSnapshotRequest
+        revision:self.cloudWatchedRevision];
+}
+
+- (NSArray *)watchedTargets:(NSDictionary *)item {
+    NSString *identifier = Text(item[@"id"]);
+    NSString *type = Text(item[@"type"]);
+    NSString *title = Text(item[@"name"]);
+    if ([type isEqual:@"movie"]) {
+        NSDictionary *entry = WatchedEntry(identifier, type, title, nil, nil);
+        return entry ? @[entry] : @[];
+    }
+    NSMutableArray *targets = [NSMutableArray array];
+    for (NSDictionary *section in self.seasons) {
+        if ([section[@"season"] integerValue] <= 0) continue;
+        for (NSDictionary *episode in List(section[@"episodes"])) {
+            if ([episode[@"unreleased"] boolValue]) continue;
+            NSDictionary *entry = WatchedEntry(identifier, type, title, episode[@"season"], episode[@"episode"]);
+            if (entry) [targets addObject:entry];
+        }
+    }
+    return MissingWatchedEntries(targets, nil);
+}
+
+- (void)updateCloudWatchedButton {
+    if (!self.cloudSelection.length) return;
+    NSMutableArray *rows = [self.rows mutableCopy];
+    for (NSUInteger index = 0; index < rows.count; index++) {
+        NSDictionary *row = rows[index];
+        if (![row[@"action"] isEqual:@"toggleWatched"]) continue;
+        NSArray *targets = [self watchedTargets:row[@"item"]];
+        NSDictionary *known = self.settings.cloudWatched;
+        NSUInteger remaining = MissingWatchedEntries(targets, known).count;
+        NSMutableDictionary *updated = [row mutableCopy];
+        updated[@"name"] = @"Marquer comme déjà vu";
+        if (targets.count && !remaining) updated[@"name"] = @"Déjà vu · Retirer le marquage";
+        else if (remaining < targets.count) updated[@"name"] = @"Gérer les épisodes vus";
+        if (self.settings.syncingWatched) updated[@"detail"] = @"Synchronisation…";
+        else if (![self.cloudSelection isEqual:self.settings.cloudSelection]) updated[@"detail"] = @"Le profil a changé";
+        else if (!targets.count) updated[@"detail"] = @"Aucun épisode disponible à marquer";
+        else if (!known) updated[@"detail"] = self.settings.watchedSnapshotRequest ? @"Chargement de l’historique…" : @"Historique indisponible · toucher pour réessayer";
+        else if (targets.count > 1) updated[@"detail"] = [NSString stringWithFormat:@"%lu/%lu épisodes sortis vus · Nuvio Cloud",
+            (unsigned long)(targets.count - remaining), (unsigned long)targets.count];
+        else updated[@"detail"] = @"Nuvio Cloud";
+        rows[index] = updated;
+        [self updateRows:rows status:self.status];
+        return;
+    }
+}
+
+- (void)applyWatchedBatch:(NSArray *)targets offset:(NSUInteger)offset removing:(BOOL)removing selection:(NSString *)selection {
+    Screen *settings = self.settings;
+    if (![selection isEqual:settings.cloudSelection]) return;
+    NSArray *batch = [targets subarrayWithRange:NSMakeRange(offset, MIN(50, targets.count - offset))];
+    NSMutableArray *payload = [NSMutableArray array];
+    NSNumber *now = @((long long)(NSDate.date.timeIntervalSince1970 * 1000));
+    for (NSDictionary *entry in batch) {
+        if (removing) [payload addObject:WatchedDeletionKey(entry)];
+        else {
+            NSMutableDictionary *record = [entry mutableCopy];
+            record[@"watched_at"] = now;
+            [payload addObject:record];
+        }
+    }
+    ProfileRequest(removing ? @"sync_delete_watched_items" : @"sync_push_watched_items",
+        @{@"p_profile_id":settings.cloudProfile, (removing ? @"p_keys" : @"p_items") : payload,
+          @"p_origin_client_id":NuvioSyncOrigin()}, ^(id result) {
+        if (![selection isEqual:settings.cloudSelection]) return;
+        if (result) {
+            NSMutableDictionary *known = [settings.cloudWatched mutableCopy] ?: [NSMutableDictionary dictionary];
+            for (NSDictionary *entry in batch) {
+                NSString *key = WatchedEntryKey(entry);
+                if (removing) [known removeObjectForKey:key];
+                else known[key] = entry;
+            }
+            settings.cloudWatched = known;
+            settings.cloudWatchedRevision++;
+            if (offset + batch.count < targets.count) {
+                [self applyWatchedBatch:targets offset:offset + batch.count removing:removing selection:selection];
+                return;
+            }
+        }
+        settings.syncingWatched = NO;
+        if (!result) {
+            settings.watchedSnapshotDate = nil;
+            if (self.view.window) [self notice:@"La synchronisation s’est interrompue. Tu peux reprendre depuis cette fiche."];
+            [settings refreshCloudWatched];
+        }
+        [NSNotificationCenter.defaultCenter postNotificationName:CloudWatchedDidUpdate object:settings];
+    });
+}
+
+- (void)toggleCloudWatched:(NSDictionary *)item {
+    Screen *settings = self.settings;
+    NSString *selection = self.cloudSelection;
+    if (![selection isEqual:settings.cloudSelection] || !AccountConnected()) {
+        [self notice:@"Choisis de nouveau un profil dans Bibliothèque."];
+        return;
+    }
+    if (settings.syncingWatched) return;
+    if (!settings.cloudWatched) {
+        [settings refreshCloudWatched];
+        [self updateCloudWatchedButton];
+        return;
+    }
+    NSArray *targets = [self watchedTargets:item];
+    if (!targets.count) return;
+    NSArray *missing = MissingWatchedEntries(targets, settings.cloudWatched);
+    NSMutableArray *known = [NSMutableArray array];
+    for (NSDictionary *entry in targets) {
+        if (settings.cloudWatched[WatchedEntryKey(entry)]) [known addObject:entry];
+    }
+    void (^apply)(BOOL) = ^(BOOL removing) {
+        if (![selection isEqual:settings.cloudSelection] || settings.syncingWatched) return;
+        settings.syncingWatched = YES;
+        settings.watchedSnapshotRequest = nil;
+        [NSNotificationCenter.defaultCenter postNotificationName:CloudWatchedDidUpdate object:settings];
+        [self applyWatchedBatch:removing ? known : missing offset:0 removing:removing selection:selection];
+    };
+    if (!known.count) { apply(NO); return; }
+    NSString *message = targets.count > 1 ? @"Tu peux compléter ou retirer le marquage des épisodes sortis pour ce profil." :
+        @"Ce titre sera retiré de l’historique de ce profil.";
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Marquage « Déjà vu »"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    if (missing.count) {
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Marquer les épisodes restants" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) { apply(NO); }]];
+    }
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Retirer le marquage" style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) { apply(YES); }]];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     if ([self.mode isEqual:@"details"] && self.settings) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudLibraryChanged:)
             name:CloudLibraryDidUpdate object:self.settings];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudWatchedChanged:)
+            name:CloudWatchedDidUpdate object:self.settings];
     }
     self.tableView.backgroundColor = UIColor.blackColor;
     self.tableView.separatorColor = [UIColor colorWithWhite:0.19 alpha:1];
@@ -577,6 +773,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 }
 - (void)cloudLibraryChanged:(NSNotification *)notification {
     [self updateCloudLibraryButton];
+}
+- (void)cloudWatchedChanged:(NSNotification *)notification {
+    [self updateCloudWatchedButton];
 }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)index {
     NSDictionary *row = index.row < self.rows.count ? self.rows[index.row] : nil;
@@ -776,6 +975,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             settings.cloudLibrary = nil;
             settings.pendingCloudLibraryKeys = nil;
             settings.cloudLibraryRevision++;
+            [settings resetCloudWatched];
             settings.cloudProfile = nil;
             settings.cloudSelection = nil;
             [settings reloadHome];
@@ -1309,14 +1509,24 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
                 }
                 NSNumber *profile = current.cloudProfile;
                 ProfileRequest(@"sync_push_watch_progress", @{@"p_profile_id":profile, @"p_entries":@[entry]}, ^(id result) {
-                    if (!result || elapsed < duration - 2 || ![selection isEqual:weakSettings.cloudSelection]) return;
-                    NSMutableDictionary *watched = [@{@"content_id":contentID, @"content_type":type,
-                        @"title":watchTitle, @"watched_at":entry[@"last_watched"]} mutableCopy];
-                    if (season && episode) {
-                        watched[@"season"] = season;
-                        watched[@"episode"] = episode;
-                    }
-                    ProfileRequest(@"sync_push_watched_items", @{@"p_profile_id":profile, @"p_items":@[watched]}, ^(id response) {});
+                    Screen *active = weakSettings;
+                    if (!result || elapsed < duration - 2 || ![selection isEqual:active.cloudSelection] || active.syncingWatched) return;
+                    NSMutableDictionary *watched = [WatchedEntry(contentID, type, watchTitle, season, episode) mutableCopy];
+                    if (!watched) return;
+                    watched[@"watched_at"] = entry[@"last_watched"];
+                    ProfileRequest(@"sync_push_watched_items", @{@"p_profile_id":profile, @"p_items":@[watched],
+                        @"p_origin_client_id":NuvioSyncOrigin()}, ^(id response) {
+                        Screen *settings = weakSettings;
+                        if (!response || ![selection isEqual:settings.cloudSelection]) return;
+                        settings.cloudWatchedRevision++;
+                        settings.watchedSnapshotDate = nil;
+                        if (settings.cloudWatched) {
+                            NSMutableDictionary *known = [settings.cloudWatched mutableCopy];
+                            known[WatchedEntryKey(watched)] = watched;
+                            settings.cloudWatched = known;
+                        }
+                        [NSNotificationCenter.defaultCenter postNotificationName:CloudWatchedDidUpdate object:settings];
+                    });
                 });
             };
         }
@@ -1496,6 +1706,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [defaults setObject:items forKey:@"NuvioSavedTitles"];
         [self notice:found == NSNotFound ? @"Titre enregistré sur cet iPad." : @"Titre retiré de cet iPad."];
     } else if ([action isEqualToString:@"toggleWatched"]) {
+        if (self.cloudSelection.length) {
+            [self toggleCloudWatched:row[@"item"]];
+            return;
+        }
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         NSMutableDictionary *saved = [[defaults dictionaryForKey:WatchedTitlesKey] mutableCopy] ?: [NSMutableDictionary dictionary];
         NSString *key = WatchKey(row[@"item"]);
