@@ -4,6 +4,7 @@
 @interface PlayerControls : UIViewController
 @property (strong) AVPlayerViewController *video;
 @property (copy) void (^showEpisodes)(PlayerControls *player);
+@property (copy) void (^showTracks)(PlayerControls *player);
 @property (nonatomic, copy) NSArray<NSDictionary *> *segments;
 @property (strong) UIButton *skipButton;
 @property (strong) id segmentObserver;
@@ -36,8 +37,12 @@
     MPVolumeView *volume = [MPVolumeView new];
     volume.showsRouteButton = NO;
     volume.accessibilityLabel = @"Volume";
-    [volume.widthAnchor constraintEqualToConstant:112].active = YES;
+    NSLayoutConstraint *volumeWidth = [volume.widthAnchor constraintEqualToConstant:112];
+    volumeWidth.priority = UILayoutPriorityDefaultHigh - 1;
+    volumeWidth.active = YES;
+    [volume.widthAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
     UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[close, [UIView new], volume]];
+    if (self.showTracks) [bar insertArrangedSubview:[self button:@"Pistes" action:@selector(tracks)] atIndex:1];
     if (self.showEpisodes) [bar insertArrangedSubview:[self button:@"Épisodes" action:@selector(episodes)] atIndex:1];
     bar.spacing = 8;
     bar.alignment = UIStackViewAlignmentCenter;
@@ -74,6 +79,10 @@
 
 - (void)episodes {
     self.showEpisodes(self);
+}
+
+- (void)tracks {
+    self.showTracks(self);
 }
 
 - (NSDictionary *)activeSegment {

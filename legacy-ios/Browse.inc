@@ -980,6 +980,7 @@ static NSArray *Titles(id entries, NSString *type) {
             [rows addObject:@{@"name":@"Bande-annonce sur YouTube", @"action":@"trailer",
                 @"trailerURL":[@"https://www.youtube.com/watch?v=" stringByAppendingString:identifier]}];
         }
+        [rows addObject:@{@"name":@"Avis du public", @"detail":@"The Movie Database", @"action":@"titleReviews"}];
         [screen updateRows:rows status:nil];
     });
 }

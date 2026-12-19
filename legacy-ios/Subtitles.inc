@@ -71,14 +71,19 @@ static void DownloadSubtitle(NSURL *url, void (^done)(NSArray *)) {
 @interface SubtitleOverlay : NSObject
 @property (strong) AVPlayer *player;
 @property (strong) id observer;
+@property (strong) UILabel *label;
 @end
 @implementation SubtitleOverlay
 - (void)dealloc {
     if (_observer) [_player removeTimeObserver:_observer];
+    [_label removeFromSuperview];
 }
 @end
 
+static char subtitleOverlayKey;
+
 static void ShowSubtitleOverlay(AVPlayerViewController *controller, NSArray *cues) {
+    objc_setAssociatedObject(controller, &subtitleOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIView *overlay = controller.contentOverlayView;
     if (!overlay || !cues.count) return;
     UILabel *label = [UILabel new];
@@ -99,12 +104,12 @@ static void ShowSubtitleOverlay(AVPlayerViewController *controller, NSArray *cue
     ]];
     SubtitleOverlay *tracker = [SubtitleOverlay new];
     tracker.player = controller.player;
+    tracker.label = label;
     tracker.observer = [controller.player addPeriodicTimeObserverForInterval:CMTimeMake(1, 10)
         queue:dispatch_get_main_queue() usingBlock:^(CMTime time) {
             NSString *text = ActiveSubtitle(cues, CMTimeGetSeconds(time));
             if (label.text != text && ![label.text isEqualToString:text]) label.text = text;
             label.hidden = !text.length;
         }];
-    static char subtitleOverlayKey;
     objc_setAssociatedObject(controller, &subtitleOverlayKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }

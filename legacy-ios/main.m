@@ -249,6 +249,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) void (^selectPlayerEpisode)(NSDictionary *episode);
 @property (copy) NSString *playingEpisodeID;
 @property (copy) void (^finishSetup)(void);
+@property (copy) void (^selectPlayerTrack)(NSDictionary *track);
 @end
 
 static BOOL SameSourceSession(Screen *screen, Screen *settings) {
@@ -424,6 +425,15 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     screen.seasonNumber = self.seasonNumber;
     screen.episodeNumber = self.episodeNumber;
     screen.resumeSeconds = self.resumeSeconds;
+    [self collectSubtitleChoices:source done:^(NSArray *tracks) {
+        NSMutableArray *ordered = [NSMutableArray arrayWithObject:@{@"name":@"Regarder sans sous-titres", @"action":@"playWithoutSubtitle"}];
+        [ordered addObjectsFromArray:tracks];
+        if (!tracks.count) [ordered addObject:@{@"name":@"Aucun sous-titre proposé pour cette source."}];
+        [screen updateRows:ordered status:nil];
+    }];
+}
+
+- (void)collectSubtitleChoices:(NSDictionary *)source done:(void (^)(NSArray *))done {
     NSMutableArray *tracks = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
     CollectSubtitleRows(tracks, seen, source[@"subtitles"], @"Fournis par la source vidéo");
@@ -451,13 +461,11 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         NSIndexSet *preferred = [tracks indexesOfObjectsPassingTest:^BOOL(NSDictionary *track, NSUInteger index, BOOL *stop) {
             return [SubtitleLanguageCode(Text(track[@"language"])) isEqual:language];
         }];
-        NSMutableArray *ordered = [NSMutableArray arrayWithObject:@{@"name":@"Regarder sans sous-titres", @"action":@"playWithoutSubtitle"}];
-        [ordered addObjectsFromArray:[tracks objectsAtIndexes:preferred]];
+        NSMutableArray *ordered = [[tracks objectsAtIndexes:preferred] mutableCopy];
         NSMutableArray *others = [tracks mutableCopy];
         [others removeObjectsAtIndexes:preferred];
         [ordered addObjectsFromArray:others];
-        if (ordered.count == 1) [ordered addObject:@{@"name":@"Aucun sous-titre proposé pour cette source."}];
-        [screen updateRows:ordered status:nil];
+        done(ordered);
     });
 }
 
@@ -762,6 +770,71 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)loadReviewsForID:(NSString *)identifier language:(NSString *)language page:(NSUInteger)page {
+    NSString *token = TMDBToken();
+    if (!token.length) {
+        [self updateRows:@[] status:@"Configure TMDB dans Paramètres → Configuration rapide pour lire les avis."];
+        return;
+    }
+    NSMutableArray *rows = [NSMutableArray arrayWithArray:self.rows ?: @[]];
+    if ([rows.lastObject[@"action"] isEqual:@"nextReviewPage"]) [rows removeLastObject];
+    if (page > 1) [self updateRows:rows status:nil];
+    __weak Screen *weakSelf = self;
+    ReadTMDBReviews(identifier, Text(self.media[@"type"]), token, language, page, ^(NSDictionary *response, NSInteger status) {
+        Screen *active = weakSelf;
+        if (!active) return;
+        if (!response) {
+            if (page > 1) [rows addObject:@{@"name":@"Réessayer la page suivante", @"action":@"nextReviewPage",
+                @"tmdbId":identifier, @"language":language, @"page":@(page)}];
+            [active updateRows:rows status:status == 401 ? @"Jeton TMDB refusé." : @"Les avis TMDB sont indisponibles."];
+            return;
+        }
+        for (id entry in List(response[@"results"])) {
+            if (![entry isKindOfClass:NSDictionary.class] || !Text(entry[@"content"]).length) continue;
+            NSString *author = Text(entry[@"author"]);
+            [rows addObject:@{@"name":author.length ? author : @"Auteur anonyme", @"detail":@"Avis TMDB",
+                @"content":entry[@"content"], @"action":@"readReview"}];
+        }
+        if (!rows.count && page == 1 && ![language isEqual:@"en-US"]) {
+            [active loadReviewsForID:identifier language:@"en-US" page:1];
+            return;
+        }
+        id total = response[@"total_pages"];
+        if (rows.count && [total isKindOfClass:NSNumber.class] && page < [total unsignedIntegerValue]) {
+            [rows addObject:@{@"name":@"Page suivante", @"action":@"nextReviewPage",
+                @"tmdbId":identifier, @"language":language, @"page":@(page + 1)}];
+        }
+        [active updateRows:rows status:@"Aucun avis pour ce titre."];
+    });
+}
+
+- (void)showTitleReviews {
+    Screen *reviews = [self openScreen:@"Avis du public · TMDB" mode:@"reviews"];
+    reviews.media = self.media;
+    NSString *token = TMDBToken();
+    if (!token.length) {
+        [reviews updateRows:@[] status:@"Configure TMDB dans Paramètres → Configuration rapide pour lire les avis."];
+        return;
+    }
+    NSString *preferred = NSLocale.preferredLanguages.firstObject ?: @"fr-FR";
+    NSString *language = [preferred stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+    NSString *identifier = PluginTMDB(self.media);
+    if (identifier.length) {
+        [reviews loadReviewsForID:identifier language:language page:1];
+        return;
+    }
+    NSString *imdb = Text(self.media[@"id"]);
+    if ([imdb rangeOfString:@"^tt[0-9]{7,10}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+        [reviews updateRows:@[] status:@"Ce titre n’a pas d’identifiant pour la recherche d’avis."];
+        return;
+    }
+    __weak Screen *weakReviews = reviews;
+    FindTMDBID(imdb, Text(self.media[@"type"]), token, ^(NSString *result, NSInteger status) {
+        if (result.length) [weakReviews loadReviewsForID:result language:language page:1];
+        else [weakReviews updateRows:@[] status:status == 401 ? @"Jeton TMDB refusé." : @"Titre indisponible sur TMDB."];
+    });
+}
+
 - (void)selectSubtitleLanguage {
     NSDictionary *names = @{@"fr":@"Français", @"en":@"Anglais", @"es":@"Espagnol", @"de":@"Allemand",
         @"it":@"Italien", @"pt":@"Portugais", @"ja":@"Japonais", @"ar":@"Arabe"};
@@ -1002,6 +1075,90 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 - (void)closePlayerEpisodeList {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
+- (void)showTracksOnPlayer:(PlayerControls *)player {
+    if (player.presentedViewController) return;
+    AVPlayerItem *item = player.video.player.currentItem;
+    if (!item) return;
+    Screen *picker = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    picker.title = @"Audio et sous-titres";
+    picker.status = @"Chargement des pistes…";
+    picker.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+        target:picker action:@selector(closePlayerEpisodeList)];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:picker];
+    navigation.modalPresentationStyle = UIModalPresentationFormSheet;
+    navigation.navigationBar.barStyle = UIBarStyleBlack;
+    navigation.navigationBar.tintColor = UIColor.whiteColor;
+    __weak PlayerControls *weakPlayer = player;
+    __weak Screen *weakPicker = picker;
+    picker.selectPlayerTrack = ^(NSDictionary *track) {
+        Screen *active = weakPicker;
+        PlayerControls *playing = weakPlayer;
+        if (!active.view.window || playing.video.player.currentItem != item || active.subtitleLoading) return;
+        AVMediaSelectionGroup *group = track[@"group"];
+        AVMediaSelectionOption *option = track[@"option"];
+        BOOL caption = [track[@"caption"] boolValue];
+        NSURL *url = HTTPS(Text(track[@"url"]));
+        if (!url) {
+            if (caption) ShowSubtitleOverlay(playing.video, nil);
+            if (group && (option || group.allowsEmptySelection)) [item selectMediaOption:option inMediaSelectionGroup:group];
+            [active dismissViewControllerAnimated:YES completion:nil];
+            return;
+        }
+        active.subtitleLoading = YES;
+        active.tableView.userInteractionEnabled = NO;
+        DownloadSubtitle(url, ^(NSArray *cues) {
+            Screen *sheet = weakPicker;
+            PlayerControls *presentingPlayer = weakPlayer;
+            if (!sheet.view.window || presentingPlayer.video.player.currentItem != item) return;
+            sheet.subtitleLoading = NO;
+            sheet.tableView.userInteractionEnabled = YES;
+            if (!cues.count) {
+                [sheet notice:@"Ce sous-titre est indisponible ou illisible."];
+                return;
+            }
+            if (group.allowsEmptySelection) [item selectMediaOption:nil inMediaSelectionGroup:group];
+            ShowSubtitleOverlay(presentingPlayer.video, cues);
+            [sheet dismissViewControllerAnimated:YES completion:nil];
+        });
+    };
+    [player presentViewController:navigation animated:YES completion:nil];
+    AVAsset *asset = item.asset;
+    NSString *key = @"availableMediaCharacteristicsWithMediaSelectionOptions";
+    [asset loadValuesAsynchronouslyForKeys:@[key] completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Screen *active = weakPicker;
+            if (!active || weakPlayer.video.player.currentItem != item) return;
+            NSMutableArray *rows = [NSMutableArray array];
+            BOOL loaded = [asset statusOfValueForKey:key error:NULL] == AVKeyValueStatusLoaded;
+            AVMediaSelectionGroup *audio = loaded ? [asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicAudible] : nil;
+            AVMediaSelectionGroup *captions = loaded ? [asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicLegible] : nil;
+            for (AVMediaSelectionOption *option in audio.options) {
+                BOOL selected = [option isEqual:[item.currentMediaSelection selectedMediaOptionInMediaSelectionGroup:audio]];
+                [rows addObject:@{@"name":option.displayName ?: @"Piste audio", @"detail":selected ? @"Audio · piste active" : @"Audio",
+                    @"action":@"playerTrack", @"group":audio, @"option":option}];
+            }
+            if (!audio.options.count) [rows addObject:@{@"name":@"Piste audio de la source"}];
+            NSMutableDictionary *off = [@{@"name":@"Désactiver les sous-titres", @"action":@"playerTrack", @"caption":@YES} mutableCopy];
+            if (captions) off[@"group"] = captions;
+            [rows addObject:off];
+            for (AVMediaSelectionOption *option in captions.options) {
+                [rows addObject:@{@"name":option.displayName ?: @"Sous-titres", @"detail":@"Sous-titres intégrés", @"action":@"playerTrack",
+                    @"group":captions, @"option":option, @"caption":@YES}];
+            }
+            [active updateRows:rows status:nil];
+            if (!self.subtitleSource) return;
+            [self collectSubtitleChoices:self.subtitleSource done:^(NSArray *tracks) {
+                for (NSDictionary *row in tracks) {
+                    NSMutableDictionary *entry = [row mutableCopy];
+                    entry[@"action"] = @"playerTrack";
+                    if (captions) entry[@"group"] = captions;
+                    [rows addObject:entry];
+                }
+                [weakPicker updateRows:rows status:nil];
+            }];
+        });
+    }];
+}
 - (void)showEpisodesOnPlayer:(PlayerControls *)player {
     if (player.presentedViewController) return;
     Screen *picker = [[Screen alloc] initWithStyle:UITableViewStylePlain];
@@ -1054,6 +1211,8 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     controller.player = [AVPlayer playerWithURL:url];
     PlayerControls *player = [PlayerControls new];
     player.video = controller;
+    __weak Screen *trackSource = self;
+    player.showTracks = ^(PlayerControls *active) { [trackSource showTracksOnPlayer:active]; };
     if ([self.media[@"type"] isEqual:@"series"]) {
         __weak Screen *weakSelf = self;
         player.showEpisodes = ^(PlayerControls *active) { [weakSelf showEpisodesOnPlayer:active]; };
@@ -1292,6 +1451,13 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
             if (!success) [self notice:@"Impossible d’ouvrir la bande-annonce."];
         }];
+    } else if ([action isEqualToString:@"titleReviews"]) {
+        [self showTitleReviews];
+    } else if ([action isEqualToString:@"nextReviewPage"]) {
+        [self loadReviewsForID:row[@"tmdbId"] language:row[@"language"] page:[row[@"page"] unsignedIntegerValue]];
+    } else if ([action isEqualToString:@"readReview"]) {
+        Screen *review = [self openScreen:row[@"name"] mode:@"review"];
+        [review updateRows:@[@{@"name":row[@"content"], @"detail":@"The Movie Database"}] status:nil];
     } else if ([action isEqualToString:@"trakt"]) {
         [self configureTrakt];
     } else if ([action isEqualToString:@"cloudProviders"]) {
@@ -1343,7 +1509,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         if (self.selectPlayerEpisode) self.selectPlayerEpisode(row);
         else [self openStreams:row];
     } else if ([action isEqualToString:@"play"]) {
+        self.subtitleSource = row;
         [self play:HTTPS(Text(row[@"url"]))];
+    } else if ([action isEqualToString:@"playerTrack"]) {
+        if (self.selectPlayerTrack) self.selectPlayerTrack(row);
     } else if ([action isEqualToString:@"playSubtitle"]) {
         [self playWithSubtitle:HTTPS(row[@"url"])];
     } else if ([action isEqualToString:@"playWithoutSubtitle"]) {

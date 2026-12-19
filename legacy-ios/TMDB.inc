@@ -28,8 +28,7 @@ static BOOL StoreTMDBToken(NSString *token) {
     return status == errSecSuccess;
 }
 
-static void FindTMDBID(NSString *imdb, NSString *type, NSString *token, void (^done)(NSString *, NSInteger)) {
-    NSURL *url = HTTPS([NSString stringWithFormat:@"https://api.themoviedb.org/3/find/%@?external_source=imdb_id", imdb]);
+static void ReadTMDB(NSURL *url, NSString *token, void (^done)(NSDictionary *, NSInteger)) {
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.timeoutInterval = 10;
     [request setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
@@ -41,15 +40,29 @@ static void FindTMDBID(NSString *imdb, NSString *type, NSString *token, void (^d
         delegate:[NuvioAccountSessionDelegate new] delegateQueue:nil];
     [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [(NSHTTPURLResponse *)response statusCode];
-        NSString *identifier = nil;
-        if (!error && status == 200 && data.length) {
-            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-            NSString *key = [type isEqual:@"series"] ? @"tv_results" : @"movie_results";
-            id match = [json isKindOfClass:NSDictionary.class] ? List(json[key]).firstObject : nil;
-            id value = [match isKindOfClass:NSDictionary.class] ? match[@"id"] : nil;
-            if ([value isKindOfClass:NSNumber.class]) identifier = PluginTMDB(@{@"tmdbId":[value stringValue]});
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{ done(identifier, status); });
+        id json = !error && status == 200 && data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ done([json isKindOfClass:NSDictionary.class] ? json : nil, status); });
     }] resume];
     [session finishTasksAndInvalidate];
+}
+
+static void FindTMDBID(NSString *imdb, NSString *type, NSString *token, void (^done)(NSString *, NSInteger)) {
+    NSURL *url = HTTPS([NSString stringWithFormat:@"https://api.themoviedb.org/3/find/%@?external_source=imdb_id", imdb]);
+    ReadTMDB(url, token, ^(NSDictionary *json, NSInteger status) {
+        NSString *key = [type isEqual:@"series"] ? @"tv_results" : @"movie_results";
+        id match = List(json[key]).firstObject;
+        id value = [match isKindOfClass:NSDictionary.class] ? match[@"id"] : nil;
+        NSString *identifier = [value isKindOfClass:NSNumber.class] ? PluginTMDB(@{@"tmdbId":[value stringValue]}) : nil;
+        done(identifier, status);
+    });
+}
+
+static void ReadTMDBReviews(NSString *identifier, NSString *type, NSString *token, NSString *language, NSUInteger page,
+    void (^done)(NSDictionary *, NSInteger)) {
+    NSString *resource = [type isEqual:@"series"] ? @"tv" : @"movie";
+    NSString *path = [NSString stringWithFormat:@"https://api.themoviedb.org/3/%@/%@/reviews", resource, identifier];
+    NSURLComponents *url = [NSURLComponents componentsWithString:path];
+    url.queryItems = @[[NSURLQueryItem queryItemWithName:@"language" value:language],
+        [NSURLQueryItem queryItemWithName:@"page" value:[@(page) stringValue]]];
+    ReadTMDB(url.URL, token, done);
 }
