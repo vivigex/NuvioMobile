@@ -82,6 +82,7 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 
 static NSString *const ProgressKey = @"NuvioLocalProgress";
 #import "Account.inc"
+#import "Downloads.inc"
 
 static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSString *name = Text(manifest[@"name"]);
@@ -132,6 +133,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 
 @interface Screen : UITableViewController
 @property (strong) DeviceLink *deviceLink;
+@property (strong) OfflineDownload *offlineDownload;
 @property (copy) NSDictionary *media;
 @property (copy) NSString *videoID;
 @property double resumeSeconds;
@@ -149,6 +151,71 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @end
 
 @implementation Screen
+
+- (void)reloadDownloads {
+    NSMutableArray *rows = [NSMutableArray array];
+    for (id file in List([NSUserDefaults.standardUserDefaults objectForKey:OfflineVideos])) {
+        if (![file isKindOfClass:NSDictionary.class]) continue;
+        NSURL *url = OfflineFile(Text(file[@"file"]), NO);
+        if (!url || ![NSFileManager.defaultManager fileExistsAtPath:url.path]) continue;
+        NSMutableDictionary *row = [file mutableCopy];
+        row[@"action"] = @"offline";
+        [rows addObject:row];
+    }
+    [self updateRows:rows status:@"Aucun téléchargement sur cet iPad."];
+}
+
+- (void)downloadSource:(NSURL *)url title:(NSString *)title {
+    if (self.offlineDownload) return;
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Téléchargement"
+        message:@"Garde Nuvio ouvert pendant le téléchargement." preferredStyle:UIAlertControllerStyleAlert];
+    OfflineDownload *download = [OfflineDownload new];
+    self.offlineDownload = download;
+    __weak Screen *weakSelf = self;
+    __weak UIAlertController *weakPrompt = prompt;
+    __weak OfflineDownload *weakDownload = download;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [weakDownload.task cancel];
+    }]];
+    download.progress = ^(double fraction) {
+        weakPrompt.message = [NSString stringWithFormat:@"%.0f %% téléchargé", fraction * 100];
+    };
+    download.finished = ^(BOOL success) {
+        Screen *screen = weakSelf;
+        if (!screen) return;
+        if (success) {
+            NSMutableDictionary *entry = [@{@"file":weakDownload.identifier, @"name":title} mutableCopy];
+            if (screen.media) entry[@"media"] = screen.media;
+            if (screen.videoID) entry[@"videoID"] = screen.videoID;
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            NSMutableArray *files = [List([defaults objectForKey:OfflineVideos]) mutableCopy];
+            [files insertObject:entry atIndex:0];
+            [defaults setObject:files forKey:OfflineVideos];
+        }
+        screen.offlineDownload = nil;
+        if (weakPrompt.presentingViewController && !weakPrompt.isBeingDismissed) {
+            [weakPrompt dismissViewControllerAnimated:YES completion:^{
+                [screen notice:success ? @"Vidéo disponible dans Téléchargements." : @"Téléchargement impossible."];
+            }];
+        }
+    };
+    [self presentViewController:prompt animated:YES completion:^{ [download start:url]; }];
+}
+
+- (void)choosePlayback:(NSDictionary *)row {
+    NSURL *url = HTTPS(row[@"url"]);
+    if (!CanDownload(url)) { [self play:url]; return; }
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Source vidéo"
+        message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Regarder" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self play:url];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Télécharger" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self downloadSource:url title:self.media[@"name"] ?: row[@"name"]]; });
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:menu animated:YES completion:nil];
+}
 
 - (void)saveToCloud:(NSDictionary *)item {
     Screen *settings = self.settings;
@@ -191,6 +258,25 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSDictionary *row = index.row < self.rows.count ? self.rows[index.row] : nil;
     return row && !row[@"action"] ? UITableViewAutomaticDimension : 62;
 }
+- (BOOL)tableView:(UITableView *)table canEditRowAtIndexPath:(NSIndexPath *)index {
+    return [self.mode isEqual:@"downloads"] && index.row < self.rows.count;
+}
+- (void)tableView:(UITableView *)table commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)index {
+    if (style != UITableViewCellEditingStyleDelete || ![self tableView:table canEditRowAtIndexPath:index]) return;
+    NSString *identifier = self.rows[index.row][@"file"];
+    NSURL *file = OfflineFile(identifier, NO);
+    if (!file || ![NSFileManager.defaultManager removeItemAtURL:file error:NULL]) {
+        [self notice:@"Impossible de supprimer cette vidéo."];
+        return;
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSArray *files = List([defaults objectForKey:OfflineVideos]);
+    NSIndexSet *remaining = [files indexesOfObjectsPassingTest:^BOOL(id item, NSUInteger idx, BOOL *stop) {
+        return [item isKindOfClass:NSDictionary.class] && ![item[@"file"] isEqual:identifier];
+    }];
+    [defaults setObject:[files objectsAtIndexes:remaining] forKey:OfflineVideos];
+    [self reloadDownloads];
+}
 
 - (void)updateRows:(NSArray<NSDictionary *> *)rows status:(NSString *)status {
     self.rows = rows;
@@ -201,6 +287,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 - (void)reloadHome {
     NSMutableArray *rows = [NSMutableArray arrayWithObject:@{@"name": @"Ouvrir une vidéo HTTPS",
         @"detail": @"Lien direct MP4 ou HLS", @"action": @"video"}];
+    [rows addObject:@{@"name":@"Téléchargements", @"detail":@"Vidéos disponibles hors connexion", @"action":@"downloads"}];
     [rows insertObject:@{@"name":@"Compte Nuvio", @"detail": AccountConnected() ? @"Appareil associé" : @"Associer cet iPad",
                          @"action":@"account"} atIndex:0];
     for (NSDictionary *addon in self.addons) {
@@ -482,8 +569,13 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         else [items removeObjectAtIndex:found];
         [defaults setObject:items forKey:@"NuvioSavedTitles"];
         [self notice:found == NSNotFound ? @"Titre enregistré sur cet iPad." : @"Titre retiré de cet iPad."];
+    } else if ([action isEqualToString:@"downloads"]) {
+        Screen *downloads = [self openScreen:@"Téléchargements" mode:@"downloads"];
+        [downloads reloadDownloads];
     } else if ([action isEqualToString:@"video"]) {
-        [self askURL:row[@"name"] placeholder:@"https://…" submit:^(NSURL *url) { [self play:url]; }];
+        [self askURL:row[@"name"] placeholder:@"https://…" submit:^(NSURL *url) {
+            [self choosePlayback:@{@"name":url.lastPathComponent ?: @"Vidéo", @"url":url.absoluteString}];
+        }];
     } else if ([action isEqualToString:@"catalog"]) {
         [self openCatalog:row];
     } else if ([action isEqualToString:@"season"]) {
@@ -493,7 +585,11 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     } else if ([action isEqualToString:@"streams"]) {
         [self openStreams:row];
     } else if ([action isEqualToString:@"play"]) {
-        [self play:HTTPS(row[@"url"])];
+        [self choosePlayback:row];
+    } else if ([action isEqualToString:@"offline"]) {
+        self.media = row[@"media"];
+        self.videoID = row[@"videoID"];
+        [self play:OfflineFile(row[@"file"], NO)];
     } else if ([action isEqualToString:@"addon"]) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:row[@"name"]
             message:nil preferredStyle:UIAlertControllerStyleAlert];
