@@ -97,6 +97,9 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 }
 
 static NSString *const ProgressKey = @"NuvioLocalProgress";
+static NSString *const TraktProgressKey = @"NuvioLocalTraktProgress";
+static NSString *const ResumeProviderKey = @"NuvioResumeProvider";
+static NSString *const ResumeProviderDidChange = @"NuvioResumeProviderDidChange";
 static NSString *const CloudLibraryDidUpdate = @"NuvioCloudLibraryDidUpdate";
 static NSString *const CloudWatchedDidUpdate = @"NuvioCloudWatchedDidUpdate";
 static NSString *const WatchedTitlesKey = @"NuvioManuallyWatchedTitles";
@@ -133,8 +136,10 @@ static NSString *NuvioSyncOrigin(void) {
     return origin;
 }
 #import "Account.inc"
+#import "PluginPermissions.inc"
 #import "Downloads.inc"
 #import "Trakt.inc"
+#import "TraktResume.inc"
 #import "Subtitles.inc"
 #import "PlaybackStartup.inc"
 #import "PluginSources.inc"
@@ -144,6 +149,10 @@ static NSString *NuvioSyncOrigin(void) {
 #import "PlayerControls.inc"
 
 static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
+
+static BOOL UsesTraktResume(void) {
+    return [[NSUserDefaults.standardUserDefaults stringForKey:ResumeProviderKey] isEqual:@"trakt"];
+}
 
 static NSURL *TitleMetadataURL(NSDictionary *item, NSArray *addons) {
     NSString *identifier = Text(item[@"id"]);
@@ -203,8 +212,11 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (strong) AVPlayer *player;
 @property (copy) NSDictionary *media;
 @property (copy) NSString *videoID;
+@property (copy) NSString *progressKey;
 @property (strong) id observer;
 @property (copy) void (^syncProgress)(double elapsed, double duration);
+@property (copy) void (^syncOnClose)(double elapsed, double duration);
+@property double initialPosition;
 @property double lastSentPosition;
 @end
 @implementation ResumePlayer
@@ -214,10 +226,14 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     if (!isfinite(seconds) || seconds < 3) return;
     double duration = CMTimeGetSeconds(self.player.currentItem.duration);
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSMutableDictionary *progress = [[defaults dictionaryForKey:ProgressKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSString *key = self.progressKey ?: ProgressKey;
+    NSMutableDictionary *progress = [[defaults dictionaryForKey:key] mutableCopy] ?: [NSMutableDictionary dictionary];
     BOOL finished = isfinite(duration) && duration > 0 && seconds >= duration - 2;
     progress[self.videoID] = @{@"media":self.media, @"seconds":finished ? @0 : @(seconds), @"date":NSDate.date};
-    [defaults setObject:progress forKey:ProgressKey];
+    [defaults setObject:progress forKey:key];
+    if (closing && self.syncOnClose && fabs(seconds - self.initialPosition) >= 1 && isfinite(duration) && duration > 0) {
+        self.syncOnClose(seconds, duration);
+    }
     double change = fabs(seconds - self.lastSentPosition);
     if (self.syncProgress && isfinite(duration) && duration > 0 &&
         (change >= 30 || (change >= 1 && (closing || seconds >= duration - 2)))) {
@@ -254,6 +270,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (strong) NSMutableSet<NSString *> *enabledPluginURLs;
 @property (strong) NSMutableDictionary<NSString *, NSSet<NSString *> *> *pluginHostPermissions;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
+@property (copy) NSArray<NSDictionary *> *traktProgress;
 @property (copy) NSArray<NSDictionary *> *cloudLibrary;
 @property (strong) NSMutableSet<NSString *> *pendingCloudLibraryKeys;
 @property NSUInteger cloudLibraryRevision;
@@ -297,7 +314,11 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [menu addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
         [menu addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad de Trakt" style:UIAlertActionStyleDestructive
             handler:^(UIAlertAction *action) {
-                if (SecItemDelete((__bridge CFDictionaryRef)TraktQuery()) == errSecSuccess) [self reloadHome];
+                if (SecItemDelete((__bridge CFDictionaryRef)TraktQuery()) != errSecSuccess) return;
+                [NSUserDefaults.standardUserDefaults removeObjectForKey:TraktProgressKey];
+                self.traktProgress = nil;
+                [self reloadHome];
+                [NSNotificationCenter.defaultCenter postNotificationName:ResumeProviderDidChange object:self];
             }]];
         [self presentViewController:menu animated:YES completion:nil];
         return;
@@ -820,12 +841,56 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     NSArray *rows = @[
         @{@"name":@"Compte Nuvio", @"detail":AccountConnected() ? @"Appareil associé" : @"Associer cet iPad", @"action":@"account"},
         @{@"name":@"Trakt", @"detail":ReadTraktSession() ? @"Compte connecté" : @"Associer un compte", @"action":@"trakt"},
+        @{@"name":@"Progression de visionnage", @"detail":UsesTraktResume() ? @"Trakt" : @"Nuvio", @"action":@"resumeProvider"},
         @{@"name":@"Extensions et plugins", @"detail":@"Ajouter, activer et désactiver les sources", @"action":@"cloudProviders"},
         @{@"name":@"Configuration rapide", @"detail":@"Compte, catalogues et sous-titres", @"action":@"setup"},
         @{@"name":@"Téléchargements", @"detail":@"Vidéos disponibles hors connexion", @"action":@"downloads"},
         @{@"name":@"Ouvrir une vidéo HTTPS", @"detail":@"Lien direct MP4 ou HLS", @"action":@"video"}
     ];
     [self updateRows:rows status:nil];
+}
+
+- (void)chooseResumeProvider {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Progression de visionnage"
+        message:@"Cette source alimente « Continuer à regarder » et la reprise de lecture." preferredStyle:UIAlertControllerStyleAlert];
+    for (NSString *provider in @[@"Nuvio", @"Trakt"]) {
+        [alert addAction:[UIAlertAction actionWithTitle:provider style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [NSUserDefaults.standardUserDefaults setObject:provider.lowercaseString forKey:ResumeProviderKey];
+            [self reloadHome];
+            [NSNotificationCenter.defaultCenter postNotificationName:ResumeProviderDidChange object:self];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (NSString *)permissionScope {
+    return self.cloudProfile ? [NSString stringWithFormat:@"profile:%@", self.cloudProfile] : @"guest";
+}
+
+- (void)restorePluginPermissions {
+    NSDictionary *scope = ReadPluginPermissions()[[self permissionScope]];
+    self.enabledPluginURLs = [NSMutableSet set];
+    self.pluginHostPermissions = [NSMutableDictionary dictionary];
+    for (id url in List(scope[@"enabled"])) {
+        if (HTTPS(Text(url))) [self.enabledPluginURLs addObject:url];
+    }
+    NSDictionary *stored = [scope[@"hosts"] isKindOfClass:NSDictionary.class] ? scope[@"hosts"] : @{};
+    for (NSString *url in self.enabledPluginURLs) {
+        NSMutableSet *hosts = [NSMutableSet set];
+        for (id host in List(stored[url])) if (Text(host).length) [hosts addObject:host];
+        if (hosts.count) self.pluginHostPermissions[url] = hosts;
+    }
+}
+
+- (BOOL)persistPluginPermissions {
+    NSMutableDictionary *permissions = ReadPluginPermissions();
+    NSMutableDictionary *hosts = [NSMutableDictionary dictionary];
+    for (NSString *url in self.enabledPluginURLs) {
+        if (self.pluginHostPermissions[url].count) hosts[url] = self.pluginHostPermissions[url].allObjects;
+    }
+    permissions[[self permissionScope]] = @{@"enabled":self.enabledPluginURLs.allObjects ?: @[], @"hosts":hosts};
+    return WritePluginPermissions(permissions);
 }
 
 - (void)notice:(NSString *)message {
@@ -926,7 +991,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         BOOL enabled = [settings.enabledPluginURLs containsObject:plugin[@"url"]];
         BOOL local = [localPlugins containsObject:plugin[@"url"]];
         NSString *detail = [NSString stringWithFormat:@"Plugin %@ · %@", local ? @"sur cet iPad" : @"Cloud",
-            enabled ? @"autorisé pour cette session" : @"désactivé"];
+            enabled ? @"autorisé sur cet iPad" : @"désactivé"];
         [rows addObject:@{@"name":plugin[@"name"], @"detail":detail, @"local":@(local),
             @"action":@"authorizePlugin", @"plugin":plugin}];
     }
@@ -1085,8 +1150,11 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
             settings.cloudAddons = nil;
             settings.cloudPlugins = nil;
-            [settings.enabledPluginURLs removeAllObjects];
-            [settings.pluginHostPermissions removeAllObjects];
+            NSMutableDictionary *permissions = ReadPluginPermissions();
+            for (NSString *scope in permissions.allKeys) {
+                if ([scope hasPrefix:@"profile:"]) [permissions removeObjectForKey:scope];
+            }
+            WritePluginPermissions(permissions);
             settings.cloudProgress = nil;
             settings.cloudLibrary = nil;
             settings.pendingCloudLibraryKeys = nil;
@@ -1094,6 +1162,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             [settings resetCloudWatched];
             settings.cloudProfile = nil;
             settings.cloudSelection = nil;
+            [settings restorePluginPermissions];
             [settings reloadHome];
             if ([self.mode isEqual:@"setup"]) [self reloadSetup];
         }]];
@@ -1244,7 +1313,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             @"Autorise ce dépôt seulement si tu lui fais confiance. Il pourra exécuter des scripts pour chercher des sources."
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:enabled ? @"Désactiver" : @"Autoriser pour cette session"
+    [alert addAction:[UIAlertAction actionWithTitle:enabled ? @"Désactiver" : @"Autoriser sur cet iPad"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             if (!SameSourceSession(self, settings)) return;
             if (enabled) {
@@ -1255,6 +1324,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
                 if (!settings.enabledPluginURLs) settings.enabledPluginURLs = [NSMutableSet set];
                 [settings.enabledPluginURLs addObject:url];
             }
+            if (![settings persistPluginPermissions]) dispatch_async(dispatch_get_main_queue(), ^{
+                [self notice:@"Impossible d’enregistrer cette autorisation sur l’iPad."];
+            });
             if ([self.mode isEqual:@"recommendedSources"]) [self reloadRecommendedSources];
             else [self reloadSourcesSettings];
         }]];
@@ -1267,6 +1339,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
                 settings.localPlugins = plugins;
                 [settings.enabledPluginURLs removeObject:url];
                 [settings.pluginHostPermissions removeObjectForKey:url];
+                [settings persistPluginPermissions];
                 [NSUserDefaults.standardUserDefaults setObject:plugins forKey:LocalPluginsKey];
                 [self reloadSourcesSettings];
             }]];
@@ -1383,13 +1456,14 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Autoriser ce domaine" message:message
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Autoriser pour cette session" style:UIAlertActionStyleDefault
+    [alert addAction:[UIAlertAction actionWithTitle:@"Autoriser sur cet iPad" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
             if (!SameSourceSession(self, settings) ||
                 ![settings.enabledPluginURLs containsObject:repository]) return;
             if (!settings.pluginHostPermissions) settings.pluginHostPermissions = [NSMutableDictionary dictionary];
             NSSet *hosts = settings.pluginHostPermissions[repository] ?: [NSSet set];
             settings.pluginHostPermissions[repository] = [hosts setByAddingObject:host];
+            [settings persistPluginPermissions];
             [self loadPluginSources];
         }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -1593,6 +1667,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     controller.player = [AVPlayer playerWithURL:url];
     PlayerControls *player = [PlayerControls new];
     player.video = controller;
+    void (^resumeWhenReady)(void) = nil;
     __weak Screen *trackSource = self;
     player.showTracks = ^(PlayerControls *active) { [trackSource showTracksOnPlayer:active]; };
     if ([self.media[@"type"] isEqual:@"series"]) {
@@ -1601,6 +1676,8 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     }
     if (self.videoID && self.media) {
         ResumePlayer *tracker = [ResumePlayer new];
+        BOOL traktResume = UsesTraktResume();
+        tracker.progressKey = traktResume ? TraktProgressKey : ProgressKey;
         NSMutableDictionary *progressMedia = [self.media mutableCopy];
         if (self.seasonNumber) progressMedia[@"season"] = self.seasonNumber;
         if (self.episodeNumber) progressMedia[@"episode"] = self.episodeNumber;
@@ -1615,7 +1692,18 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         NSString *watchTitle = Text(self.media[@"name"]);
         NSNumber *season = self.seasonNumber;
         NSNumber *episode = self.episodeNumber;
-        if (settings.cloudProfile && selection.length && contentID.length &&
+        if (traktResume && ReadTraktSession()) {
+            tracker.syncOnClose = ^(double elapsed, double duration) {
+                NSDictionary *payload = TraktStopPayload(contentID, type, season, episode, elapsed, duration);
+                if (!payload || !UsesTraktResume()) return;
+                NSString *path = elapsed >= duration - 2 ? @"/scrobble/stop" : @"/scrobble/pause";
+                TraktAuthorizedRequest(path, payload, ^(NSInteger status, id value, NSHTTPURLResponse *http) {
+                    if (status >= 200 && status < 300) {
+                        [NSNotificationCenter.defaultCenter postNotificationName:ResumeProviderDidChange object:settings];
+                    }
+                });
+            };
+        } else if (!traktResume && settings.cloudProfile && selection.length && contentID.length &&
             ([type isEqual:@"movie"] || ([type isEqual:@"series"] && season && episode))) {
             __weak Screen *weakSettings = settings;
             tracker.syncProgress = ^(double elapsed, double duration) {
@@ -1653,19 +1741,34 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         }
         static char trackerKey;
         objc_setAssociatedObject(controller, &trackerKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
-        NSDictionary *latest = LatestResumeItems(progress, settings.cloudProgress)[self.videoID];
+        NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:tracker.progressKey];
+        NSArray *remote = traktResume ? settings.traktProgress : settings.cloudProgress;
+        NSDictionary *latest = LatestResumeItems(progress, remote)[self.videoID];
         double seconds = latest ? [latest[@"resumeSeconds"] doubleValue] : self.resumeSeconds;
         tracker.lastSentPosition = seconds;
-        if (seconds > 0) [controller.player seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
+        tracker.initialPosition = seconds;
         __weak ResumePlayer *weakPlayer = tracker;
+        double percent = [latest[@"resumePercent"] doubleValue];
+        if (percent > 0) {
+            resumeWhenReady = ^{
+                ResumePlayer *active = weakPlayer;
+                double duration = CMTimeGetSeconds(active.player.currentItem.duration);
+                double target = isfinite(duration) && duration > 0 ? duration * percent / 100.0 : seconds;
+                if (target <= 0) return;
+                active.initialPosition = target;
+                active.lastSentPosition = target;
+                [active.player seekToTime:CMTimeMakeWithSeconds(target, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+            };
+        } else if (seconds > 0) {
+            [controller.player seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
+        }
         tracker.observer = [controller.player addPeriodicTimeObserverForInterval:CMTimeMake(10, 1)
             queue:dispatch_get_main_queue() usingBlock:^(CMTime time) { [weakPlayer savePositionForClosing:NO]; }];
     }
     player.modalPresentationStyle = UIModalPresentationFullScreen;
     NSURL *segmentsURL = SegmentURL(Text(self.media[@"id"]), Text(self.media[@"type"]), self.seasonNumber, self.episodeNumber);
     [self presentViewController:player animated:YES completion:^{
-        ShowPlaybackStartup(controller, player, Text(self.media[@"name"]));
+        ShowPlaybackStartup(controller, player, Text(self.media[@"name"]), resumeWhenReady);
         if (cues.count) ShowSubtitleOverlay(controller, cues);
         [controller.player play];
         if (segmentsURL) {
@@ -1857,6 +1960,8 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [review updateRows:@[@{@"name":row[@"content"], @"detail":@"The Movie Database"}] status:nil];
     } else if ([action isEqualToString:@"trakt"]) {
         [self configureTrakt];
+    } else if ([action isEqualToString:@"resumeProvider"]) {
+        [self chooseResumeProvider];
     } else if ([action isEqualToString:@"cloudProviders"]) {
         [self showSourcesSettings];
     } else if ([action isEqualToString:@"recommendedSources"]) {
@@ -1998,6 +2103,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [plugins addObject:entry];
     }
     home.localPlugins = plugins;
+    [home restorePluginPermissions];
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.window.rootViewController = MakeNavigation(home);
     [self.window makeKeyAndVisible];

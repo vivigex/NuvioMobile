@@ -31,7 +31,7 @@ static NSDictionary<NSString *, NSDictionary *> *LatestResumeItems(NSDictionary 
 static NSArray<NSDictionary *> *VisibleResumeItems(NSDictionary<NSString *, NSDictionary *> *latest) {
     NSMutableArray *items = [NSMutableArray array];
     for (NSDictionary *item in latest.allValues) {
-        if ([item[@"resumeSeconds"] doubleValue] >= 3) [items addObject:item];
+        if ([item[@"resumeSeconds"] doubleValue] >= 3 || [item[@"resumePercent"] doubleValue] > 0) [items addObject:item];
     }
     [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         NSComparisonResult time = [ResumeDate(b) compare:ResumeDate(a)];

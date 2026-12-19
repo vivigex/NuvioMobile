@@ -7,6 +7,7 @@
 @property (strong) UIView *overlay;
 @property (strong) NSTimer *timer;
 @property NSTimeInterval startedAt;
+@property (copy) void (^onReady)(void);
 - (void)check;
 @end
 
@@ -34,7 +35,13 @@
     self.timer = nil;
     [self.overlay removeFromSuperview];
     self.overlay = nil;
-    if (state == PlaybackStartupReady || !presenter.presentingViewController) return;
+    if (state == PlaybackStartupReady) {
+        if (self.onReady) self.onReady();
+        self.onReady = nil;
+        return;
+    }
+    self.onReady = nil;
+    if (!presenter.presentingViewController) return;
 
     [controller.player pause];
     NSString *message = state == PlaybackStartupTimedOut
@@ -52,10 +59,11 @@
 }
 @end
 
-static void ShowPlaybackStartup(AVPlayerViewController *controller, UIViewController *presenter, NSString *title) {
+static void ShowPlaybackStartup(AVPlayerViewController *controller, UIViewController *presenter, NSString *title, void (^onReady)(void)) {
     PlayerStartup *startup = [PlayerStartup new];
     startup.controller = controller;
     startup.presenter = presenter;
+    startup.onReady = onReady;
     startup.startedAt = NSProcessInfo.processInfo.systemUptime;
     UIView *container = controller.contentOverlayView;
     if (container) {

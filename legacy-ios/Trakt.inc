@@ -77,13 +77,13 @@ static void TraktRequest(NSString *host, NSString *path, NSString *client, NSStr
     [session finishTasksAndInvalidate];
 }
 
-static void TraktFetch(NSString *path, TraktResponse done) {
+static void TraktAuthorizedRequest(NSString *path, NSDictionary *params, TraktResponse done) {
     NSDictionary *session = ReadTraktSession();
     NSString *client = Text(session[@"client_id"]);
     NSString *access = Text(session[@"access_token"]);
     NSString *refresh = Text(session[@"refresh_token"]);
     if (!client.length || !access.length || !refresh.length) { done(401, nil, nil); return; }
-    TraktRequest(@"https://api.trakt.tv", path, client, access, nil, ^(NSInteger status, id value, NSHTTPURLResponse *http) {
+    TraktRequest(@"https://api.trakt.tv", path, client, access, params, ^(NSInteger status, id value, NSHTTPURLResponse *http) {
         if (![ReadTraktSession() isEqual:session]) { done(401, nil, nil); return; }
         if (status != 401) { done(status, value, http); return; }
         TraktRequest(@"https://auth.trakt.tv", @"/oauth/token", client, nil,
@@ -94,13 +94,16 @@ static void TraktFetch(NSString *path, TraktResponse done) {
                     return;
                 }
                 NSDictionary *updated = ReadTraktSession();
-                TraktRequest(@"https://api.trakt.tv", path, client, renewed[@"access_token"], nil,
+                TraktRequest(@"https://api.trakt.tv", path, client, renewed[@"access_token"], params,
                     ^(NSInteger retried, id result, NSHTTPURLResponse *newResponse) {
                         if (![ReadTraktSession() isEqual:updated]) { done(401, nil, nil); return; }
                         done(retried, result, newResponse);
                     });
             });
     });
+}
+static void TraktFetch(NSString *path, TraktResponse done) {
+    TraktAuthorizedRequest(path, nil, done);
 }
 
 @interface TraktLogin : NSObject

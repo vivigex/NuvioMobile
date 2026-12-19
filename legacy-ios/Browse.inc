@@ -150,6 +150,8 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (copy) void (^finishStartupProfile)(void);
 @property BOOL loadingCloudProfile;
 @property (copy) NSString *progressRequest;
+@property (copy) NSString *traktResumeRequest;
+@property (strong) UIView *resumeStatus;
 @property NSInteger libraryType;
 @property BOOL alphabeticalLibrary;
 @end
@@ -194,6 +196,8 @@ static NSArray *Titles(id entries, NSString *type) {
     if (self.page == 0) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudBrowseDidUpdate:)
             name:CloudBrowseDidUpdate object:self.settings];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resumeProviderChanged:)
+            name:ResumeProviderDidChange object:self.settings];
         [self loadCatalogs:@""];
     }
     if (self.page == 2) {
@@ -206,9 +210,15 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)refreshCatalogs {
     [self loadCatalogs:@""];
+    if (UsesTraktResume()) [self readTraktResume];
 }
 - (void)cloudBrowseDidUpdate:(NSNotification *)notification {
     if (![self.loadedAddons isEqualToArray:[self.settings playbackAddons]]) [self loadCatalogs:@""];
+    [self refreshProgress];
+}
+- (void)resumeProviderChanged:(NSNotification *)notification {
+    self.traktResumeRequest = nil;
+    if (UsesTraktResume()) [self readTraktResume];
     [self refreshProgress];
 }
 - (void)viewDidAppear:(BOOL)animated {
@@ -235,6 +245,7 @@ static NSArray *Titles(id entries, NSString *type) {
         NSArray *addons = [self.settings playbackAddons];
         if (![self.loadedAddons isEqualToArray:addons]) [self loadCatalogs:@""];
         [self refreshProgress];
+        if (UsesTraktResume()) [self readTraktResume];
     }
     if (self.page == 2) {
         if (self.loadingCloudProfile && self.settings.cloudProfile) return;
@@ -327,13 +338,12 @@ static NSArray *Titles(id entries, NSString *type) {
     self.settings.cloudProgress = nil;
     self.settings.cloudAddons = nil;
     self.settings.cloudPlugins = nil;
-    self.settings.enabledPluginURLs = [NSMutableSet set];
-    self.settings.pluginHostPermissions = nil;
     self.settings.cloudLibrary = nil;
     self.settings.pendingCloudLibraryKeys = nil;
     self.settings.cloudLibraryRevision++;
     [self.settings resetCloudWatched];
     self.settings.cloudProfile = profile[@"profile_index"];
+    [self.settings restorePluginPermissions];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if ([profile[@"pin_enabled"] isEqual:@NO]) [defaults setObject:profile[@"profile_index"] forKey:@"NuvioRememberedProfile"];
@@ -430,7 +440,9 @@ static NSArray *Titles(id entries, NSString *type) {
         else if (self.settings.cloudLibrary) [self message:@"La bibliothèque de ce profil est vide."];
     }
     NSArray *cloudProgress = VisibleResumeItems(LatestResumeItems(nil, self.settings.cloudProgress));
-    if (self.settings.cloudProfile && cloudProgress.count) [self shelf:@"Continuer à regarder · Cloud" items:cloudProgress];
+    if (!UsesTraktResume() && self.settings.cloudProfile && cloudProgress.count) {
+        [self shelf:@"Continuer à regarder · Cloud" items:cloudProgress];
+    }
 }
 - (void)openTraktWatchlist {
     Browse *watchlist = [Browse new];
@@ -660,11 +672,56 @@ static NSArray *Titles(id entries, NSString *type) {
         [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation revision:self.settings.cloudLibraryRevision];
     });
 }
+- (void)readTraktResume {
+    if (self.traktResumeRequest || !ReadTraktSession() || !UsesTraktResume()) return;
+    NSString *request = NSUUID.UUID.UUIDString;
+    self.traktResumeRequest = request;
+    TraktFetch(@"/sync/playback?extended=full&limit=24", ^(NSInteger status, id result, NSHTTPURLResponse *http) {
+        if (![self.traktResumeRequest isEqual:request] || !UsesTraktResume()) return;
+        if (status != 200 || ![result isKindOfClass:NSArray.class]) {
+            self.traktResumeRequest = nil;
+            return;
+        }
+        NSMutableArray *items = [NSMutableArray array];
+        dispatch_group_t group = dispatch_group_create();
+        NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
+        for (id row in List(result)) {
+            if (![row isKindOfClass:NSDictionary.class]) continue;
+            NSMutableDictionary *item = [TraktResumeItem(row) mutableCopy];
+            if (!item) continue;
+            [items addObject:item];
+            dispatch_group_enter(group);
+            GetJSON(Resource(manifest, @"meta", item[@"type"], item[@"id"]), ^(NSDictionary *response) {
+                NSDictionary *meta = [response[@"meta"] isKindOfClass:NSDictionary.class] ? response[@"meta"] : @{};
+                for (NSString *key in @[@"poster", @"background", @"description"]) {
+                    if (Text(meta[key]).length) item[key] = meta[key];
+                }
+                dispatch_group_leave(group);
+            });
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            if (![self.traktResumeRequest isEqual:request] || !UsesTraktResume()) return;
+            self.traktResumeRequest = nil;
+            self.settings.traktProgress = items;
+            [self refreshProgress];
+        });
+    });
+}
 - (void)refreshProgress {
     [self.resumeHeading removeFromSuperview];
     [self.resumeShelf removeFromSuperview];
-    NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
-    NSArray *items = VisibleResumeItems(LatestResumeItems(progress, self.settings.cloudProgress));
+    [self.resumeStatus removeFromSuperview];
+    BOOL trakt = UsesTraktResume();
+    if (trakt && !ReadTraktSession()) {
+        UILabel *status = Caption(16, NO);
+        status.numberOfLines = 0;
+        status.text = @"Associe Trakt dans Paramètres pour retrouver ta progression.";
+        self.resumeStatus = status;
+        [self.stack insertArrangedSubview:status atIndex:0];
+    }
+    NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:trakt ? TraktProgressKey : ProgressKey];
+    NSArray *remote = trakt ? self.settings.traktProgress : self.settings.cloudProgress;
+    NSArray *items = VisibleResumeItems(LatestResumeItems(progress, remote));
     if (!items.count) return;
     [self shelf:@"Continuer à regarder" items:items];
     NSArray *views = self.stack.arrangedSubviews;
@@ -942,7 +999,7 @@ static NSArray *Titles(id entries, NSString *type) {
     screen.cloudSelection = self.settings.cloudSelection;
     screen.mode = @"details";
     NSMutableDictionary *media = [item mutableCopy];
-    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds", @"resumeDate", @"season", @"episode"]];
+    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds", @"resumePercent", @"resumeDate", @"season", @"episode"]];
     screen.media = media;
     screen.status = @"Chargement…";
     [self.navigationController pushViewController:screen animated:YES];
