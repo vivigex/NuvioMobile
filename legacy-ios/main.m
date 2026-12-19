@@ -96,6 +96,7 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 }
 
 static NSString *const ProgressKey = @"NuvioLocalProgress";
+static NSString *const CloudLibraryDidUpdate = @"NuvioCloudLibraryDidUpdate";
 static NSString *const WatchedTitlesKey = @"NuvioManuallyWatchedTitles";
 static NSString *const LocalPluginsKey = @"NuvioLegacyPluginRepositories";
 static NSString *const DisabledAddonsKey = @"NuvioLegacyDisabledAddonURLs";
@@ -127,6 +128,7 @@ static NSString *WatchKey(NSDictionary *item) {
 #import "PlaybackStartup.inc"
 #import "PluginSources.inc"
 #import "TMDB.inc"
+#import "ResumeHistory.inc"
 #import "PlayerControls.inc"
 
 static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
@@ -194,11 +196,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     double duration = CMTimeGetSeconds(self.player.currentItem.duration);
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSMutableDictionary *progress = [[defaults dictionaryForKey:ProgressKey] mutableCopy] ?: [NSMutableDictionary dictionary];
-    if (isfinite(duration) && duration > 0 && seconds >= duration - 2) {
-        [progress removeObjectForKey:self.videoID];
-    } else {
-        progress[self.videoID] = @{@"media":self.media, @"seconds":@(seconds), @"date":NSDate.date};
-    }
+    BOOL finished = isfinite(duration) && duration > 0 && seconds >= duration - 2;
+    progress[self.videoID] = @{@"media":self.media, @"seconds":finished ? @0 : @(seconds), @"date":NSDate.date};
     [defaults setObject:progress forKey:ProgressKey];
     double change = fabs(seconds - self.lastSentPosition);
     if (self.syncProgress && isfinite(duration) && duration > 0 &&
@@ -236,6 +235,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (strong) NSMutableSet<NSString *> *enabledPluginURLs;
 @property (strong) NSMutableDictionary<NSString *, NSSet<NSString *> *> *pluginHostPermissions;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
+@property (copy) NSArray<NSDictionary *> *cloudLibrary;
+@property (strong) NSMutableSet<NSString *> *pendingCloudLibraryKeys;
+@property NSUInteger cloudLibraryRevision;
 @property (copy) NSNumber *cloudProfile;
 @property (copy) NSString *cloudSelection;
 @property (weak) Screen *settings;
@@ -482,12 +484,48 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     });
 }
 
-- (void)saveToCloud:(NSDictionary *)item {
+- (BOOL)cloudLibraryContains:(NSDictionary *)item {
+    NSString *key = WatchKey(item);
+    for (NSDictionary *entry in self.settings.cloudLibrary) {
+        if ([WatchKey(entry) isEqual:key]) return YES;
+    }
+    return NO;
+}
+
+- (void)updateCloudLibraryButton {
+    NSMutableArray *rows = [self.rows mutableCopy];
+    for (NSUInteger index = 0; index < rows.count; index++) {
+        NSDictionary *row = rows[index];
+        if (![row[@"action"] isEqual:@"cloudBookmark"]) continue;
+        NSMutableDictionary *updated = [row mutableCopy];
+        BOOL stored = [self cloudLibraryContains:row[@"item"]];
+        updated[@"name"] = stored ? @"Retirer de Nuvio Cloud" : @"Enregistrer dans Nuvio Cloud";
+        NSString *key = WatchKey(row[@"item"]);
+        if ([self.settings.pendingCloudLibraryKeys containsObject:key]) updated[@"detail"] = @"Synchronisation…";
+        else if (!self.settings.cloudLibrary) updated[@"detail"] = @"Bibliothèque Cloud indisponible";
+        else [updated removeObjectForKey:@"detail"];
+        rows[index] = updated;
+        [self updateRows:rows status:self.status];
+        return;
+    }
+}
+
+- (void)toggleCloudLibraryItem:(NSDictionary *)item {
     Screen *settings = self.settings;
     if (!settings.cloudProfile || ![self.cloudSelection isEqual:settings.cloudSelection] || !AccountConnected()) {
         [self notice:@"Choisis de nouveau un profil dans Bibliothèque."];
         return;
     }
+    if (!settings.cloudLibrary) {
+        [self notice:@"Ouvre Bibliothèque pour actualiser les titres de ce profil."];
+        return;
+    }
+    NSString *key = WatchKey(item);
+    if ([settings.pendingCloudLibraryKeys containsObject:key]) return;
+    if (!settings.pendingCloudLibraryKeys) settings.pendingCloudLibraryKeys = [NSMutableSet set];
+    [settings.pendingCloudLibraryKeys addObject:key];
+    [self updateCloudLibraryButton];
+    BOOL removing = [self cloudLibraryContains:item];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *origin = [defaults stringForKey:@"NuvioSyncClientID"];
     if (!origin.length) {
@@ -501,15 +539,32 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     }
     if (Text(item[@"releaseInfo"]).length) entry[@"release_info"] = item[@"releaseInfo"];
     NSString *selection = self.cloudSelection;
-    ProfileRequest(@"sync_push_library_items", @{@"p_profile_id":settings.cloudProfile,
-        @"p_items":@[entry], @"p_origin_client_id":origin}, ^(id result) {
-        if (![selection isEqual:settings.cloudSelection] || !self.view.window) return;
-        [self notice:result ? @"Titre enregistré dans la bibliothèque Nuvio Cloud." : @"Enregistrement Cloud impossible."];
+    NSDictionary *identity = @{@"content_id":item[@"id"], @"content_type":item[@"type"]};
+    ProfileRequest(removing ? @"sync_delete_library_items" : @"sync_push_library_items",
+        @{@"p_profile_id":settings.cloudProfile, (removing ? @"p_keys" : @"p_items") : @[(removing ? identity : entry)],
+          @"p_origin_client_id":origin}, ^(id result) {
+        if (![selection isEqual:settings.cloudSelection]) return;
+        [settings.pendingCloudLibraryKeys removeObject:key];
+        if (result) {
+            NSMutableArray *items = [NSMutableArray array];
+            if (!removing) [items addObject:item];
+            for (NSDictionary *saved in settings.cloudLibrary) {
+                if (![WatchKey(saved) isEqual:key]) [items addObject:saved];
+            }
+            settings.cloudLibrary = items;
+            settings.cloudLibraryRevision++;
+        }
+        [NSNotificationCenter.defaultCenter postNotificationName:CloudLibraryDidUpdate object:settings];
+        if (!result && self.view.window) [self notice:@"La bibliothèque Cloud n’a pas pu être mise à jour."];
     });
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self.mode isEqual:@"details"] && self.settings) {
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudLibraryChanged:)
+            name:CloudLibraryDidUpdate object:self.settings];
+    }
     self.tableView.backgroundColor = UIColor.blackColor;
     self.tableView.separatorColor = [UIColor colorWithWhite:0.19 alpha:1];
     self.tableView.tableFooterView = [UIView new];
@@ -519,6 +574,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addAddon)];
         [self reloadHome];
     }
+}
+- (void)cloudLibraryChanged:(NSNotification *)notification {
+    [self updateCloudLibraryButton];
 }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)index {
     NSDictionary *row = index.row < self.rows.count ? self.rows[index.row] : nil;
@@ -715,6 +773,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             [settings.enabledPluginURLs removeAllObjects];
             [settings.pluginHostPermissions removeAllObjects];
             settings.cloudProgress = nil;
+            settings.cloudLibrary = nil;
+            settings.pendingCloudLibraryKeys = nil;
+            settings.cloudLibraryRevision++;
             settings.cloudProfile = nil;
             settings.cloudSelection = nil;
             [settings reloadHome];
@@ -1262,7 +1323,8 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         static char trackerKey;
         objc_setAssociatedObject(controller, &trackerKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
-        double seconds = self.resumeSeconds > 0 ? self.resumeSeconds : [progress[self.videoID][@"seconds"] doubleValue];
+        NSDictionary *latest = LatestResumeItems(progress, settings.cloudProgress)[self.videoID];
+        double seconds = latest ? [latest[@"resumeSeconds"] doubleValue] : self.resumeSeconds;
         tracker.lastSentPosition = seconds;
         if (seconds > 0) [controller.player seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
         __weak ResumePlayer *weakPlayer = tracker;
@@ -1421,7 +1483,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     if ([action isEqualToString:@"account"]) {
         [self configureNuvio];
     } else if ([action isEqualToString:@"cloudBookmark"]) {
-        [self saveToCloud:row[@"item"]];
+        [self toggleCloudLibraryItem:row[@"item"]];
     } else if ([action isEqualToString:@"bookmark"]) {
         NSDictionary *item = row[@"item"];
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;

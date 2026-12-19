@@ -146,10 +146,10 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (strong) UIButton *cloudButton;
 @property (strong) NSMapTable<UICollectionView *, NSLayoutConstraint *> *gridHeights;
 @property (copy) NSArray *loadedAddons;
-@property (copy) NSArray *profileLibrary;
 @property BOOL attemptedRememberedProfile;
 @property (copy) void (^finishStartupProfile)(void);
 @property BOOL loadingCloudProfile;
+@property (copy) NSString *progressRequest;
 @property NSInteger libraryType;
 @property BOOL alphabeticalLibrary;
 @end
@@ -195,6 +195,12 @@ static NSArray *Titles(id entries, NSString *type) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudBrowseDidUpdate:)
             name:CloudBrowseDidUpdate object:self.settings];
         [self loadCatalogs:@""];
+    }
+    if (self.page == 2) {
+        UIRefreshControl *refresh = [UIRefreshControl new];
+        [refresh addTarget:self action:@selector(refreshCloudLibrary) forControlEvents:UIControlEventValueChanged];
+        self.scroll.refreshControl = refresh;
+        self.scroll.alwaysBounceVertical = YES;
     }
     if (self.page == 3) [self readTraktWatchlist:1 items:[NSMutableArray array]];
 }
@@ -243,8 +249,9 @@ static NSArray *Titles(id entries, NSString *type) {
             [self.cloudButton addTarget:self action:@selector(chooseProfile:) forControlEvents:UIControlEventTouchUpInside];
             [self.stack addArrangedSubview:self.cloudButton];
         }
-        if (self.settings.cloudProfile && self.profileLibrary) {
+        if (self.settings.cloudProfile) {
             [self displayCloudLibrary];
+            [self refreshCloudLibrary];
             return;
         }
         [self displayCloudLibrary];
@@ -321,7 +328,9 @@ static NSArray *Titles(id entries, NSString *type) {
     self.settings.cloudPlugins = nil;
     self.settings.enabledPluginURLs = [NSMutableSet set];
     self.settings.pluginHostPermissions = nil;
-    self.profileLibrary = nil;
+    self.settings.cloudLibrary = nil;
+    self.settings.pendingCloudLibraryKeys = nil;
+    self.settings.cloudLibraryRevision++;
     self.settings.cloudProfile = profile[@"profile_index"];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -332,14 +341,33 @@ static NSArray *Titles(id entries, NSString *type) {
     [self readCloudAddons:profile generation:generation];
     [self completeStartupProfile];
 }
-- (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items generation:(NSUInteger)generation {
+- (void)refreshCloudLibrary {
+    NSNumber *profile = self.settings.cloudProfile;
+    if (!profile || !AccountConnected()) {
+        [self.scroll.refreshControl endRefreshing];
+        return;
+    }
+    if (self.loadingCloudProfile) return;
+    self.loadingCloudProfile = YES;
+    [self readLibrary:@{@"profile_index":profile} offset:0 items:[NSMutableArray array]
+        generation:self.generation revision:self.settings.cloudLibraryRevision];
+}
+- (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items
+    generation:(NSUInteger)generation revision:(NSUInteger)revision {
+    NSString *selection = self.settings.cloudSelection;
     ProfileRequest(@"sync_pull_library", @{@"p_profile_id":profile[@"profile_index"], @"p_offset":@(offset), @"p_limit":@100}, ^(id result) {
-        if (generation != self.generation || !AccountConnected()) return;
+        if (generation != self.generation || ![selection isEqual:self.settings.cloudSelection]) return;
+        if (revision != self.settings.cloudLibraryRevision) {
+            self.loadingCloudProfile = NO;
+            [self refreshCloudLibrary];
+            return;
+        }
         if (![result isKindOfClass:NSArray.class]) {
             self.loadingCloudProfile = NO;
-            [self clearResults];
-            [self message:@"Bibliothèque Nuvio indisponible."];
-            [self readCloudProgress:profile library:@[] generation:generation];
+            [self.scroll.refreshControl endRefreshing];
+            [self displayCloudLibrary];
+            [self message:@"Impossible d’actualiser la bibliothèque Nuvio."];
+            [self readCloudProgress:profile library:self.settings.cloudLibrary ?: @[] generation:generation];
             return;
         }
         for (id entry in result) {
@@ -348,14 +376,17 @@ static NSArray *Titles(id entries, NSString *type) {
             if (![@[@"movie", @"series"] containsObject:type]) continue;
             NSMutableDictionary *meta = [entry mutableCopy];
             meta[@"id"] = Text(entry[@"content_id"]);
+            meta[@"releaseInfo"] = Text(entry[@"release_info"]);
             [items addObjectsFromArray:Titles(@[meta], type)];
         }
         if ([result count] == 100) {
-            [self readLibrary:profile offset:offset + 100 items:items generation:generation];
+            [self readLibrary:profile offset:offset + 100 items:items generation:generation revision:revision];
         } else {
             self.loadingCloudProfile = NO;
-            self.profileLibrary = [items copy];
+            [self.scroll.refreshControl endRefreshing];
+            self.settings.cloudLibrary = items;
             [self displayCloudLibrary];
+            [NSNotificationCenter.defaultCenter postNotificationName:CloudLibraryDidUpdate object:self.settings];
             [self readCloudProgress:profile library:items generation:generation];
         }
     });
@@ -375,7 +406,7 @@ static NSArray *Titles(id entries, NSString *type) {
         [self.stack addArrangedSubview:history];
     }
     NSArray *local = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
-    NSArray *cloud = self.settings.cloudProfile ? self.profileLibrary : @[];
+    NSArray *cloud = self.settings.cloudProfile ? self.settings.cloudLibrary : @[];
     if (local.count || cloud.count) {
         UISegmentedControl *types = [[UISegmentedControl alloc] initWithItems:@[@"Tout", @"Films", @"Séries"]];
         types.selectedSegmentIndex = self.libraryType;
@@ -393,11 +424,11 @@ static NSArray *Titles(id entries, NSString *type) {
         if (cloudResults.count) [self shelf:@"Bibliothèque Nuvio Cloud" items:cloudResults];
         if (!localResults.count && !cloudResults.count) [self message:@"Aucun titre de ce type."];
     } else {
-        [self message:self.settings.cloudProfile ? @"La bibliothèque de ce profil est vide." : @"Enregistre un titre depuis sa fiche pour le retrouver ici."];
+        if (!self.settings.cloudProfile) [self message:@"Enregistre un titre depuis sa fiche pour le retrouver ici."];
+        else if (self.settings.cloudLibrary) [self message:@"La bibliothèque de ce profil est vide."];
     }
-    if (self.settings.cloudProfile && self.settings.cloudProgress.count) {
-        [self shelf:@"Continuer à regarder · Cloud" items:self.settings.cloudProgress];
-    }
+    NSArray *cloudProgress = VisibleResumeItems(LatestResumeItems(nil, self.settings.cloudProgress));
+    if (self.settings.cloudProfile && cloudProgress.count) [self shelf:@"Continuer à regarder · Cloud" items:cloudProgress];
 }
 - (void)openTraktWatchlist {
     Browse *watchlist = [Browse new];
@@ -506,9 +537,16 @@ static NSArray *Titles(id entries, NSString *type) {
     });
 }
 - (void)readCloudProgress:(NSDictionary *)profile library:(NSArray *)library generation:(NSUInteger)generation {
+    NSString *selection = self.settings.cloudSelection;
+    NSString *request = NSUUID.UUID.UUIDString;
+    self.progressRequest = request;
     ProfileRequest(@"sync_pull_watch_progress", @{@"p_profile_id":profile[@"profile_index"], @"p_limit":@24}, ^(id result) {
-        if (generation != self.generation || !AccountConnected()) return;
-        if (![result isKindOfClass:NSArray.class]) [self message:@"Progression Cloud indisponible."];
+        if (generation != self.generation || ![selection isEqual:self.settings.cloudSelection] ||
+            ![request isEqual:self.progressRequest]) return;
+        if (![result isKindOfClass:NSArray.class]) {
+            [self message:@"Progression Cloud indisponible."];
+            return;
+        }
         NSMutableDictionary *saved = [NSMutableDictionary dictionary];
         for (NSDictionary *item in library) saved[item[@"id"]] = item;
         NSMutableArray *progress = [NSMutableArray array];
@@ -519,26 +557,30 @@ static NSArray *Titles(id entries, NSString *type) {
             if (!identifier.length || ![@[@"movie", @"series"] containsObject:type]) continue;
             NSNumber *position = [entry[@"position"] isKindOfClass:NSNumber.class] ? entry[@"position"] : @0;
             NSNumber *duration = [entry[@"duration"] isKindOfClass:NSNumber.class] ? entry[@"duration"] : @0;
-            if (position.doubleValue < 3000 || (duration.doubleValue > 0 && position.doubleValue >= duration.doubleValue - 2000)) continue;
             NSString *video = Text(entry[@"video_id"]);
             if (!video.length && [type isEqual:@"movie"]) video = identifier;
             if (!video.length) continue;
             NSDictionary *item = saved[identifier] ?: @{@"name":identifier, @"id":identifier, @"type":type};
             NSMutableDictionary *resume = [item mutableCopy];
             resume[@"resumeID"] = video;
-            resume[@"resumeSeconds"] = @(position.doubleValue / 1000.0);
+            BOOL finished = duration.doubleValue > 0 && position.doubleValue >= duration.doubleValue - 2000;
+            resume[@"resumeSeconds"] = finished ? @0 : @(position.doubleValue / 1000.0);
+            if ([entry[@"last_watched"] isKindOfClass:NSNumber.class]) {
+                resume[@"resumeDate"] = [NSDate dateWithTimeIntervalSince1970:[entry[@"last_watched"] doubleValue] / 1000.0];
+            }
             if ([entry[@"season"] isKindOfClass:NSNumber.class]) resume[@"season"] = entry[@"season"];
             if ([entry[@"episode"] isKindOfClass:NSNumber.class]) resume[@"episode"] = entry[@"episode"];
             [progress addObject:resume];
         }
-        [self enrichProgress:progress generation:generation];
+        [self enrichProgress:progress generation:generation request:request];
     });
 }
-- (void)enrichProgress:(NSArray<NSMutableDictionary *> *)progress generation:(NSUInteger)generation {
+- (void)enrichProgress:(NSArray<NSMutableDictionary *> *)progress generation:(NSUInteger)generation request:(NSString *)request {
+    NSString *selection = self.settings.cloudSelection;
     dispatch_group_t group = dispatch_group_create();
     NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
     for (NSMutableDictionary *item in progress) {
-        if (![item[@"name"] isEqual:item[@"id"]] || ![item[@"id"] hasPrefix:@"tt"]) continue;
+        if ([item[@"resumeSeconds"] doubleValue] < 3 || ![item[@"name"] isEqual:item[@"id"]] || ![item[@"id"] hasPrefix:@"tt"]) continue;
         dispatch_group_enter(group);
         GetJSON(Resource(manifest, @"meta", item[@"type"], item[@"id"]), ^(NSDictionary *response) {
             NSDictionary *meta = [response[@"meta"] isKindOfClass:NSDictionary.class] ? response[@"meta"] : @{};
@@ -549,10 +591,11 @@ static NSArray *Titles(id entries, NSString *type) {
         });
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        if (generation != self.generation || !AccountConnected()) return;
+        if (generation != self.generation || ![selection isEqual:self.settings.cloudSelection] ||
+            ![request isEqual:self.progressRequest]) return;
         self.settings.cloudProgress = progress;
         [NSNotificationCenter.defaultCenter postNotificationName:CloudBrowseDidUpdate object:self.settings];
-        if (progress.count) [self shelf:@"Continuer à regarder · Cloud" items:progress];
+        [self displayCloudLibrary];
     });
 }
 - (void)readCloudAddons:(NSDictionary *)profile generation:(NSUInteger)generation {
@@ -612,26 +655,14 @@ static NSArray *Titles(id entries, NSString *type) {
         }
         self.settings.cloudPlugins = plugins;
         [self.settings reloadHome];
-        [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
+        [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation revision:self.settings.cloudLibraryRevision];
     });
 }
 - (void)refreshProgress {
     [self.resumeHeading removeFromSuperview];
     [self.resumeShelf removeFromSuperview];
     NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:ProgressKey];
-    NSArray *keys = [progress keysSortedByValueUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [b[@"date"] compare:a[@"date"]];
-    }];
-    NSMutableArray *items = [NSMutableArray array];
-    for (NSString *key in keys) {
-        NSMutableDictionary *media = [progress[key][@"media"] mutableCopy];
-        if (!media) continue;
-        media[@"resumeID"] = key;
-        [items addObject:media];
-    }
-    for (NSDictionary *item in self.settings.cloudProgress) {
-        if (!progress[item[@"resumeID"]]) [items addObject:item];
-    }
+    NSArray *items = VisibleResumeItems(LatestResumeItems(progress, self.settings.cloudProgress));
     if (!items.count) return;
     [self shelf:@"Continuer à regarder" items:items];
     NSArray *views = self.stack.arrangedSubviews;
@@ -909,7 +940,7 @@ static NSArray *Titles(id entries, NSString *type) {
     screen.cloudSelection = self.settings.cloudSelection;
     screen.mode = @"details";
     NSMutableDictionary *media = [item mutableCopy];
-    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds", @"season", @"episode"]];
+    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds", @"resumeDate", @"season", @"episode"]];
     screen.media = media;
     screen.status = @"Chargement…";
     [self.navigationController pushViewController:screen animated:YES];
@@ -982,6 +1013,7 @@ static NSArray *Titles(id entries, NSString *type) {
         }
         [rows addObject:@{@"name":@"Avis du public", @"detail":@"The Movie Database", @"action":@"titleReviews"}];
         [screen updateRows:rows status:nil];
+        [screen updateCloudLibraryButton];
     });
 }
 @end
