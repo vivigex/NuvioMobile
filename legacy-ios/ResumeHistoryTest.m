@@ -25,6 +25,31 @@ int main(void) {
         NSCAssert([latest[@"remoteFinished"][@"resumeSeconds"] isEqual:@0], @"A remote finish beats an older local entry");
         NSArray *expected = @[@"recent", @"same", @"old"];
         NSCAssert([[visible valueForKey:@"resumeID"] isEqual:expected], @"Only active items newest first, including existing records");
+
+        NSDictionary *completed = @{@"type":@"series", @"id":@"tt1", @"resumeID":@"first",
+            @"resumeSeconds":@0, @"resumeCompleted":@YES, @"resumeDate":late};
+        NSDictionary *playing = @{@"type":@"series", @"id":@"tt1", @"resumeID":@"second",
+            @"resumeSeconds":@20, @"resumeDate":early};
+        NSArray *seasons = @[
+            @{@"season":@0, @"episodes":@[@{@"id":@"special", @"season":@0, @"episode":@1}]},
+            @{@"season":@1, @"episodes":@[@{@"id":@"first", @"season":@1, @"episode":@1}]},
+            @{@"season":@2, @"episodes":@[
+                @{@"id":@"third", @"season":@2, @"episode":@2},
+                @{@"id":@"second", @"season":@2, @"episode":@1, @"unreleased":@YES},
+            ]},
+        ];
+        NSArray *activity = LatestSeriesActivity(@{@"first":completed, @"second":playing});
+        NSCAssert(activity.count == 1 && [activity.firstObject isEqual:completed], @"Use the most recent episode activity");
+        NSCAssert(NextResumeEpisode(completed, seasons) == nil, @"Wait for the next episode's release");
+        NSDictionary *released = @{@"id":@"second", @"season":@2, @"episode":@1};
+        NSArray *releasedSeasons = @[seasons[0], seasons[1], @{@"season":@2, @"episodes":@[seasons[2][@"episodes"][0], released]}];
+        NSCAssert([NextResumeEpisode(completed, releasedSeasons) isEqual:released], @"Find the next numbered episode across seasons");
+        NSCAssert(NextResumeEpisode(@{@"resumeID":@"missing"}, releasedSeasons) == nil, @"Require a matching episode");
+        NSCAssert(NextResumeEpisode(@{@"resumeID":@"third"}, releasedSeasons) == nil, @"Hide completed series with no next episode");
+        NSMutableDictionary *restarted = [playing mutableCopy];
+        restarted[@"resumeDate"] = [late dateByAddingTimeInterval:5];
+        NSCAssert([LatestSeriesActivity(@{@"first":completed, @"second":restarted}).firstObject isEqual:restarted],
+                  @"A newer in-progress episode takes priority");
     }
     return 0;
 }

@@ -229,7 +229,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSString *key = self.progressKey ?: ProgressKey;
     NSMutableDictionary *progress = [[defaults dictionaryForKey:key] mutableCopy] ?: [NSMutableDictionary dictionary];
     BOOL finished = isfinite(duration) && duration > 0 && seconds >= duration - 2;
-    progress[self.videoID] = @{@"media":self.media, @"seconds":finished ? @0 : @(seconds), @"date":NSDate.date};
+    progress[self.videoID] = @{@"media":self.media, @"seconds":finished ? @0 : @(seconds), @"completed":@(finished), @"date":NSDate.date};
     [defaults setObject:progress forKey:key];
     if (closing && self.syncOnClose && fabs(seconds - self.initialPosition) >= 1 && isfinite(duration) && duration > 0) {
         self.syncOnClose(seconds, duration);

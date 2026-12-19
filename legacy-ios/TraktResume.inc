@@ -16,17 +16,18 @@ static BOOL TraktResumeEpisode(id season, id episode) {
         [season integerValue] >= 0 && [episode integerValue] > 0;
 }
 
-static NSDictionary *TraktResumeItem(NSDictionary *entry) {
+static NSDictionary *TraktProgressItem(NSDictionary *entry, BOOL completed) {
     BOOL series = [entry[@"type"] isEqual:@"episode"];
+    if (completed && !series) return nil;
     if (!series && ![entry[@"type"] isEqual:@"movie"]) return nil;
     NSDictionary *title = TraktResumeDictionary(entry[series ? @"show" : @"movie"]);
     NSDictionary *video = series ? TraktResumeDictionary(entry[@"episode"]) : title;
     NSString *identifier = TraktResumeDictionary(title[@"ids"])[@"imdb"];
     if (!TraktResumeIMDb(identifier) || (series && !TraktResumeEpisode(video[@"season"], video[@"number"]))) return nil;
-    if (![entry[@"progress"] isKindOfClass:NSNumber.class]) return nil;
-    double percent = [entry[@"progress"] doubleValue];
+    if (!completed && ![entry[@"progress"] isKindOfClass:NSNumber.class]) return nil;
+    double percent = completed ? 0 : [entry[@"progress"] doubleValue];
     double minutes = [video[@"runtime"] isKindOfClass:NSNumber.class] ? [video[@"runtime"] doubleValue] : 0;
-    if (!isfinite(percent) || percent <= 0 || percent >= 100) return nil;
+    if (!completed && (!isfinite(percent) || percent <= 0 || percent >= 100)) return nil;
     NSString *resumeID = series ? [NSString stringWithFormat:@"%@:%@:%@", identifier, video[@"season"], video[@"number"]] : identifier;
     NSString *name = [title[@"title"] isKindOfClass:NSString.class] ? title[@"title"] : identifier;
     NSMutableDictionary *item = [@{@"id":identifier, @"type":series ? @"series" : @"movie",
@@ -36,17 +37,30 @@ static NSDictionary *TraktResumeItem(NSDictionary *entry) {
         item[@"season"] = video[@"season"];
         item[@"episode"] = video[@"number"];
     }
-    if ([entry[@"paused_at"] isKindOfClass:NSString.class]) {
+    id timestamp = entry[completed ? @"watched_at" : @"paused_at"];
+    if ([timestamp isKindOfClass:NSString.class]) {
         NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];
         formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
-        NSDate *date = [formatter dateFromString:entry[@"paused_at"]];
+        NSDate *date = [formatter dateFromString:timestamp];
         if (!date) {
             formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime;
-            date = [formatter dateFromString:entry[@"paused_at"]];
+            date = [formatter dateFromString:timestamp];
         }
         item[@"resumeDate"] = date;
     }
+    if (completed) {
+        if (!item[@"resumeDate"]) return nil;
+        item[@"resumeCompleted"] = @YES;
+    }
     return item;
+}
+
+static NSDictionary *TraktResumeItem(NSDictionary *entry) {
+    return TraktProgressItem(entry, NO);
+}
+
+static NSDictionary *TraktWatchedEpisode(NSDictionary *entry) {
+    return TraktProgressItem(entry, YES);
 }
 
 static NSDictionary *TraktStopPayload(NSString *identifier, NSString *type, NSNumber *season, NSNumber *episode,

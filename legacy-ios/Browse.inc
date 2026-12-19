@@ -112,8 +112,9 @@ static void AddArtworkURLs(NSMutableOrderedSet<NSURL *> *urls, id value) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect bounds = self.contentView.bounds;
-    self.art.frame = CGRectMake(0, 0, bounds.size.width, bounds.size.height - 30);
-    self.caption.frame = CGRectMake(0, bounds.size.height - 29, bounds.size.width, 28);
+    CGFloat captionHeight = self.caption.numberOfLines == 2 ? 40 : 30;
+    self.art.frame = CGRectMake(0, 0, bounds.size.width, bounds.size.height - captionHeight);
+    self.caption.frame = CGRectMake(0, bounds.size.height - captionHeight + 1, bounds.size.width, captionHeight - 2);
 }
 @end
 
@@ -143,6 +144,8 @@ static NSArray *Titles(id entries, NSString *type) {
 @property NSInteger page;
 @property (strong) UIView *resumeHeading;
 @property (strong) UIView *resumeShelf;
+@property (strong) NSMutableDictionary<NSURL *, NSDictionary *> *resumeMetadata;
+@property (strong) NSMutableSet<NSURL *> *resumeMetadataRequests;
 @property (strong) UIButton *cloudButton;
 @property (strong) NSMapTable<UICollectionView *, NSLayoutConstraint *> *gridHeights;
 @property (copy) NSArray *loadedAddons;
@@ -242,6 +245,9 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     if (self.page == 0) {
+        for (NSURL *url in self.resumeMetadata.allKeys) {
+            if (!self.resumeMetadata[url].count) [self.resumeMetadata removeObjectForKey:url];
+        }
         NSArray *addons = [self.settings playbackAddons];
         if (![self.loadedAddons isEqualToArray:addons]) [self loadCatalogs:@""];
         [self refreshProgress];
@@ -579,6 +585,7 @@ static NSArray *Titles(id entries, NSString *type) {
             resume[@"resumeID"] = video;
             BOOL finished = duration.doubleValue > 0 && position.doubleValue >= duration.doubleValue - 2000;
             resume[@"resumeSeconds"] = finished ? @0 : @(position.doubleValue / 1000.0);
+            resume[@"resumeCompleted"] = @(finished);
             if ([entry[@"last_watched"] isKindOfClass:NSNumber.class]) {
                 resume[@"resumeDate"] = [NSDate dateWithTimeIntervalSince1970:[entry[@"last_watched"] doubleValue] / 1000.0];
             }
@@ -676,16 +683,12 @@ static NSArray *Titles(id entries, NSString *type) {
     if (self.traktResumeRequest || !ReadTraktSession() || !UsesTraktResume()) return;
     NSString *request = NSUUID.UUID.UUIDString;
     self.traktResumeRequest = request;
+    NSMutableArray *items = [NSMutableArray array];
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_enter(group);
     TraktFetch(@"/sync/playback?extended=full&limit=24", ^(NSInteger status, id result, NSHTTPURLResponse *http) {
-        if (![self.traktResumeRequest isEqual:request] || !UsesTraktResume()) return;
-        if (status != 200 || ![result isKindOfClass:NSArray.class]) {
-            self.traktResumeRequest = nil;
-            return;
-        }
-        NSMutableArray *items = [NSMutableArray array];
-        dispatch_group_t group = dispatch_group_create();
         NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
-        for (id row in List(result)) {
+        for (id row in status == 200 ? List(result) : @[]) {
             if (![row isKindOfClass:NSDictionary.class]) continue;
             NSMutableDictionary *item = [TraktResumeItem(row) mutableCopy];
             if (!item) continue;
@@ -699,13 +702,86 @@ static NSArray *Titles(id entries, NSString *type) {
                 dispatch_group_leave(group);
             });
         }
-        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-            if (![self.traktResumeRequest isEqual:request] || !UsesTraktResume()) return;
-            self.traktResumeRequest = nil;
-            self.settings.traktProgress = items;
-            [self refreshProgress];
+        if (status != 200 || ![result isKindOfClass:NSArray.class]) {
+            for (NSDictionary *item in self.settings.traktProgress) {
+                if (![item[@"resumeCompleted"] boolValue]) [items addObject:item];
+            }
+        }
+        if (![self.traktResumeRequest isEqual:request] || !UsesTraktResume()) {
+            dispatch_group_leave(group);
+            return;
+        }
+        TraktFetch(@"/users/me/history/episodes?limit=24", ^(NSInteger historyStatus, id history, NSHTTPURLResponse *historyHTTP) {
+            if (historyStatus == 200 && [history isKindOfClass:NSArray.class]) {
+                for (id entry in List(history)) {
+                    if (![entry isKindOfClass:NSDictionary.class]) continue;
+                    NSDictionary *item = TraktWatchedEpisode(entry);
+                    if (item) [items addObject:item];
+                }
+            } else {
+                for (NSDictionary *item in self.settings.traktProgress) {
+                    if ([item[@"resumeCompleted"] boolValue]) [items addObject:item];
+                }
+            }
+            dispatch_group_leave(group);
         });
     });
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (![self.traktResumeRequest isEqual:request] || !UsesTraktResume()) return;
+        self.traktResumeRequest = nil;
+        self.settings.traktProgress = items;
+        [self refreshProgress];
+    });
+}
+- (NSArray<NSDictionary *> *)homeResumeItems:(NSDictionary *)latest {
+    NSMutableDictionary *candidates = [latest mutableCopy];
+    for (NSString *key in latest) {
+        if ([latest[key][@"type"] isEqual:@"series"]) [candidates removeObjectForKey:key];
+    }
+
+    if (!self.resumeMetadata) self.resumeMetadata = [NSMutableDictionary dictionary];
+    if (!self.resumeMetadataRequests) self.resumeMetadataRequests = [NSMutableSet set];
+    NSArray *addons = [self.settings playbackAddons];
+    dispatch_group_t requests = dispatch_group_create();
+    NSUInteger completedCount = 0;
+    BOOL fetching = NO;
+    for (NSDictionary *series in LatestSeriesActivity(latest)) {
+        NSString *resumeID = series[@"resumeID"];
+        if (![series[@"resumeCompleted"] boolValue]) {
+            candidates[resumeID] = series;
+            continue;
+        }
+        if (completedCount++ >= 12) continue;
+        NSURL *url = TitleMetadataURL(series, addons);
+        if (!url) continue;
+        NSDictionary *metadata = self.resumeMetadata[url];
+        if (!metadata) {
+            if ([self.resumeMetadataRequests containsObject:url]) continue;
+            [self.resumeMetadataRequests addObject:url];
+            fetching = YES;
+            dispatch_group_enter(requests);
+            GetJSON(url, ^(NSDictionary *response) {
+                id meta = response[@"meta"];
+                self.resumeMetadata[url] = [meta isKindOfClass:NSDictionary.class] ? meta : @{};
+                [self.resumeMetadataRequests removeObject:url];
+                dispatch_group_leave(requests);
+            });
+            continue;
+        }
+        NSDictionary *next = NextResumeEpisode(series, SeasonRows(metadata));
+        if (!next) continue;
+        NSMutableDictionary *item = [series mutableCopy];
+        for (NSString *key in @[@"name", @"poster", @"background"]) {
+            if (Text(metadata[key]).length) item[key] = metadata[key];
+        }
+        item[@"resumeID"] = next[@"id"];
+        item[@"season"] = next[@"season"];
+        item[@"episode"] = next[@"episode"];
+        item[@"resumeNextEpisode"] = @YES;
+        candidates[next[@"id"]] = item;
+    }
+    if (fetching) dispatch_group_notify(requests, dispatch_get_main_queue(), ^{ [self refreshProgress]; });
+    return VisibleResumeItems(candidates);
 }
 - (void)refreshProgress {
     [self.resumeHeading removeFromSuperview];
@@ -721,7 +797,7 @@ static NSArray *Titles(id entries, NSString *type) {
     }
     NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:trakt ? TraktProgressKey : ProgressKey];
     NSArray *remote = trakt ? self.settings.traktProgress : self.settings.cloudProgress;
-    NSArray *items = VisibleResumeItems(LatestResumeItems(progress, remote));
+    NSArray *items = [self homeResumeItems:LatestResumeItems(progress, remote)];
     if (!items.count) return;
     [self shelf:@"Continuer à regarder" items:items];
     NSArray *views = self.stack.arrangedSubviews;
@@ -983,8 +1059,13 @@ static NSArray *Titles(id entries, NSString *type) {
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collection cellForItemAtIndexPath:(NSIndexPath *)index {
     Poster *cell = [collection dequeueReusableCellWithReuseIdentifier:@"poster" forIndexPath:index];
     NSDictionary *item = [self.shelves objectForKey:collection][index.item];
-    cell.caption.text = item[@"name"];
-    cell.accessibilityLabel = item[@"name"];
+    BOOL nextEpisode = [item[@"resumeNextEpisode"] boolValue];
+    cell.caption.numberOfLines = nextEpisode ? 2 : 1;
+    cell.caption.text = nextEpisode ?
+        [NSString stringWithFormat:@"À suivre · S%@ E%@\n%@", item[@"season"], item[@"episode"], item[@"name"]] : item[@"name"];
+    cell.accessibilityLabel = nextEpisode ?
+        [NSString stringWithFormat:@"%@. Épisode suivant, saison %@, épisode %@.", item[@"name"], item[@"season"], item[@"episode"]] : item[@"name"];
+    [cell setNeedsLayout];
     [cell.art show:item[@"poster"] fallback:item[@"background"] title:item[@"name"]];
     return cell;
 }
@@ -999,12 +1080,15 @@ static NSArray *Titles(id entries, NSString *type) {
     screen.cloudSelection = self.settings.cloudSelection;
     screen.mode = @"details";
     NSMutableDictionary *media = [item mutableCopy];
-    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds", @"resumePercent", @"resumeDate", @"season", @"episode"]];
+    [media removeObjectsForKeys:@[@"resumeID", @"resumeSeconds", @"resumePercent", @"resumeDate", @"resumeCompleted",
+        @"resumeNextEpisode", @"season", @"episode"]];
     screen.media = media;
     screen.status = @"Chargement…";
     [self.navigationController pushViewController:screen animated:YES];
     NSArray *resumeRows = item[@"resumeID"] ?
-        @[@{@"name":@"Reprendre la lecture", @"action":@"streams",
+        @[@{@"name":[item[@"resumeNextEpisode"] boolValue] ?
+            [NSString stringWithFormat:@"Épisode suivant · S%@ E%@", item[@"season"], item[@"episode"]] : @"Reprendre la lecture",
+            @"action":@"streams",
             @"id":item[@"resumeID"], @"type":item[@"type"], @"resumeSeconds":item[@"resumeSeconds"] ?: @0,
             @"season":item[@"season"] ?: NSNull.null, @"episode":item[@"episode"] ?: NSNull.null}] : @[];
     if (resumeRows.count) [screen updateRows:resumeRows status:nil];
