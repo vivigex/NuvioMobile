@@ -15,11 +15,12 @@ Prototype natif indépendant de l’interface Compose, destiné à l’iPad Air 
 - Ouverture manuelle de liens HTTPS MP4 ou HLS. Les formats et codecs dépendent d’AVPlayer et de l’iPad.
 - Téléchargement au premier plan des fichiers MP4 proposés par une source directe. Les vidéos téléchargées sont accessibles hors connexion dans **Paramètres → Téléchargements**.
 - Consultation de l’historique Nuvio Cloud du profil, avec ajout des lectures terminées sur l’iPad.
+- Liste de suivi Trakt en lecture. Dans **Paramètres → Trakt**, renseigner l’identifiant public d’une [application de développement Trakt](https://developer.trakt.tv/docs/create-an-app) utilisable par le compte. L’adresse de retour est `org.nuviolegacy.player://trakt/callback`. Une fois associée, la liste est accessible dans **Bibliothèque**. Nuvio Legacy utilise l’API Trakt et n’est ni approuvé ni certifié par Trakt.
 - Accueil et recherche de films et séries via Cinemeta et les extensions compatibles. Les résultats, la bibliothèque et les saisons ont leurs propres écrans. Les recherches récentes et les favoris locaux restent sur l’iPad.
 - L’association d’appareil et la lecture de la bibliothèque Cloud utilisent la clé cliente publique du serveur officiel, publiée par [Nuvio](https://github.com/NuvioMedia/self-host/blob/main/.env.example). La variable de compilation facultative `NUVIO_PUBLISHABLE_KEY` peut remplacer cette valeur. Les jetons de session sont conservés dans le trousseau de l’iPad.
 - Les adresses d’extensions sont enregistrées localement. Cinemeta fournit des métadonnées. Les liens de lecture proviennent des extensions ajoutées.
 
-Le choix d’un profil Cloud charge sa bibliothèque, ses extensions actives et sa progression récente. La bibliothèque retrouve le dernier profil choisi si celui-ci demeure sans code. Une fois le profil sélectionné, une fiche permet d’enregistrer un titre dans le Cloud et le lecteur envoie la progression de lecture à Nuvio. Les positions restent également enregistrées sur l’iPad. Le lecteur accepte les sources HTTPS directes compatibles avec AVPlayer sur l’iPad. La bibliothèque Trakt requiert une intégration distincte.
+Le choix d’un profil Cloud charge sa bibliothèque, ses extensions actives et sa progression récente. La bibliothèque retrouve le dernier profil choisi si celui-ci demeure sans code. Une fois le profil sélectionné, une fiche permet d’enregistrer un titre dans le Cloud et le lecteur envoie la progression de lecture à Nuvio. Les positions restent également enregistrées sur l’iPad. Le lecteur accepte les sources HTTPS directes compatibles avec AVPlayer sur l’iPad.
 
 ## Compilation
 

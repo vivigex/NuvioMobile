@@ -187,6 +187,7 @@ static NSArray *Titles(id entries, NSString *type) {
         [self showRecentSearches];
     }
     if (self.page == 0) [self loadCatalogs:@""];
+    if (self.page == 3) [self readTraktWatchlist:1 items:[NSMutableArray array]];
 }
 - (void)refreshCatalogs {
     [self loadCatalogs:@""];
@@ -323,6 +324,12 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)displayCloudLibrary {
     [self clearResults];
+    if (ReadTraktSession()) {
+        UIButton *trakt = [UIButton buttonWithType:UIButtonTypeSystem];
+        [trakt setTitle:@"Liste de suivi Trakt" forState:UIControlStateNormal];
+        [trakt addTarget:self action:@selector(openTraktWatchlist) forControlEvents:UIControlEventTouchUpInside];
+        [self.stack addArrangedSubview:trakt];
+    }
     if (self.settings.cloudProfile) {
         UIButton *history = [UIButton buttonWithType:UIButtonTypeSystem];
         [history setTitle:@"Historique Nuvio Cloud" forState:UIControlStateNormal];
@@ -353,6 +360,60 @@ static NSArray *Titles(id entries, NSString *type) {
     if (self.settings.cloudProfile && self.settings.cloudProgress.count) {
         [self shelf:@"Continuer à regarder · Cloud" items:self.settings.cloudProgress];
     }
+}
+- (void)openTraktWatchlist {
+    Browse *watchlist = [Browse new];
+    watchlist.settings = self.settings;
+    watchlist.page = 3;
+    watchlist.title = @"Liste de suivi Trakt";
+    [self.navigationController pushViewController:watchlist animated:YES];
+}
+- (void)readTraktWatchlist:(NSUInteger)page items:(NSMutableArray *)items {
+    NSString *path = [NSString stringWithFormat:@"/users/me/watchlist?limit=100&page=%lu", (unsigned long)page];
+    if (page == 1) [self message:@"Chargement de la liste de suivi…"];
+    TraktFetch(path, ^(NSInteger status, id result, NSHTTPURLResponse *http) {
+        if (![self.navigationController.viewControllers containsObject:self]) return;
+        if (status != 200 || ![result isKindOfClass:NSArray.class]) {
+            [self clearResults];
+            [self message:status == 401 ? @"Reconnecte ton compte Trakt dans Paramètres." : @"Liste de suivi Trakt indisponible."];
+            if (items.count) [self shelf:@"Titres déjà chargés" items:items];
+            return;
+        }
+        for (id row in result) {
+            if (![row isKindOfClass:NSDictionary.class]) continue;
+            NSString *kind = Text(row[@"type"]);
+            if (![@[@"movie", @"show"] containsObject:kind] || ![row[kind] isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *media = row[kind];
+            NSDictionary *ids = [media[@"ids"] isKindOfClass:NSDictionary.class] ? media[@"ids"] : @{};
+            NSString *identifier = Text(ids[@"imdb"]);
+            if (!identifier.length && [ids[@"tmdb"] isKindOfClass:NSNumber.class]) {
+                identifier = [@"tmdb:" stringByAppendingString:[ids[@"tmdb"] stringValue]];
+            }
+            NSString *title = Text(media[@"title"]);
+            if (!identifier.length || !title.length) continue;
+            NSMutableDictionary *item = [@{@"id":identifier, @"name":title,
+                @"type":[kind isEqual:@"movie"] ? @"movie" : @"series"} mutableCopy];
+            if ([identifier rangeOfString:@"^tt[0-9]+$" options:NSRegularExpressionSearch].location != NSNotFound) {
+                item[@"poster"] = [NSString stringWithFormat:@"https://images.metahub.space/poster/small/%@/img", identifier];
+                item[@"background"] = [NSString stringWithFormat:@"https://images.metahub.space/background/medium/%@/img", identifier];
+            }
+            [items addObject:item];
+        }
+        NSUInteger lastPage = 0;
+        for (id field in http.allHeaderFields) {
+            if ([Text(field).lowercaseString isEqual:@"x-pagination-page-count"]) {
+                id value = http.allHeaderFields[field];
+                if ([value respondsToSelector:@selector(integerValue)]) lastPage = MAX(0, [value integerValue]);
+            }
+        }
+        if (page < lastPage) {
+            [self readTraktWatchlist:page + 1 items:items];
+            return;
+        }
+        [self clearResults];
+        if (items.count) [self shelf:@"Liste de suivi" items:items];
+        else [self message:@"Aucun film ou série dans cette liste Trakt."];
+    });
 }
 - (NSArray *)filterTitles:(NSArray *)titles {
     NSArray *filtered = titles ?: @[];
@@ -692,7 +753,7 @@ static NSArray *Titles(id entries, NSString *type) {
     heading.text = name;
     [self.stack addArrangedSubview:heading];
     UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
-    BOOL grid = self.page == 2 || self.page == 1;
+    BOOL grid = self.page != 0;
     layout.scrollDirection = grid ? UICollectionViewScrollDirectionVertical : UICollectionViewScrollDirectionHorizontal;
     layout.itemSize = CGSizeMake(128, 222);
     layout.minimumLineSpacing = 10;

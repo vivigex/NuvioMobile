@@ -83,6 +83,7 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 static NSString *const ProgressKey = @"NuvioLocalProgress";
 #import "Account.inc"
 #import "Downloads.inc"
+#import "Trakt.inc"
 
 static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSString *name = Text(manifest[@"name"]);
@@ -134,6 +135,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @interface Screen : UITableViewController
 @property (strong) DeviceLink *deviceLink;
 @property (strong) OfflineDownload *offlineDownload;
+@property (strong) TraktLogin *traktLogin;
 @property (copy) NSDictionary *media;
 @property (copy) NSString *videoID;
 @property double resumeSeconds;
@@ -151,6 +153,61 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @end
 
 @implementation Screen
+
+- (void)configureTrakt {
+    if (self.traktLogin) return;
+    if (ReadTraktSession()) {
+        UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Compte Trakt"
+            message:@"Ta liste de suivi est disponible dans Bibliothèque." preferredStyle:UIAlertControllerStyleAlert];
+        [menu addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
+        [menu addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad de Trakt" style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *action) {
+                if (SecItemDelete((__bridge CFDictionaryRef)TraktQuery()) == errSecSuccess) [self reloadHome];
+            }]];
+        [self presentViewController:menu animated:YES completion:nil];
+        return;
+    }
+
+    NSString *configured = [NSUserDefaults.standardUserDefaults stringForKey:TraktClientStorageKey];
+    NSString *instructions = [NSString stringWithFormat:
+        @"Entre le Client ID de ton application de développement Trakt. Adresse de retour : %@.", TraktRedirectURI];
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Associer Trakt" message:instructions
+        preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"Client ID Trakt";
+        field.text = configured;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Continuer" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *client = [weakPrompt.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        id<UIViewControllerTransitionCoordinator> transition = weakPrompt.transitionCoordinator;
+        void (^connect)(void) = ^{ [self startTrakt:client]; };
+        if (![transition animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            connect();
+        }]) dispatch_async(dispatch_get_main_queue(), connect);
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)startTrakt:(NSString *)client {
+    NSCharacterSet *valid = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"];
+    if (!client.length || client.length > 128 || [client rangeOfCharacterFromSet:valid.invertedSet].location != NSNotFound) {
+        [self notice:@"Entre un Client ID Trakt valide."];
+        return;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:client forKey:TraktClientStorageKey];
+    self.traktLogin = [TraktLogin new];
+    self.traktLogin.window = self.view.window;
+    __weak Screen *weakSelf = self;
+    [self.traktLogin start:client completion:^(NSString *message) {
+        weakSelf.traktLogin = nil;
+        [weakSelf reloadHome];
+        if (weakSelf.view.window) [weakSelf notice:message];
+    }];
+}
 
 - (void)reloadDownloads {
     NSMutableArray *rows = [NSMutableArray array];
@@ -289,6 +346,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSMutableArray *rows = [NSMutableArray arrayWithObject:@{@"name": @"Ouvrir une vidéo HTTPS",
         @"detail": @"Lien direct MP4 ou HLS", @"action": @"video"}];
     [rows addObject:@{@"name":@"Téléchargements", @"detail":@"Vidéos disponibles hors connexion", @"action":@"downloads"}];
+    [rows addObject:@{@"name":@"Trakt", @"detail":ReadTraktSession() ? @"Compte connecté" : @"Associer un compte",
+        @"action":@"trakt"}];
     [rows insertObject:@{@"name":@"Compte Nuvio", @"detail": AccountConnected() ? @"Appareil associé" : @"Associer cet iPad",
                          @"action":@"account"} atIndex:0];
     for (NSDictionary *addon in self.addons) {
@@ -582,6 +641,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         else [items removeObjectAtIndex:found];
         [defaults setObject:items forKey:@"NuvioSavedTitles"];
         [self notice:found == NSNotFound ? @"Titre enregistré sur cet iPad." : @"Titre retiré de cet iPad."];
+    } else if ([action isEqualToString:@"trakt"]) {
+        [self configureTrakt];
     } else if ([action isEqualToString:@"downloads"]) {
         Screen *downloads = [self openScreen:@"Téléchargements" mode:@"downloads"];
         [downloads reloadDownloads];
