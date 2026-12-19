@@ -220,12 +220,13 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) void (^syncOnClose)(double elapsed, double duration);
 @property double initialPosition;
 @property double lastSentPosition;
+@property BOOL playbackStarted;
 @end
 @implementation ResumePlayer
 - (void)savePositionForClosing:(BOOL)closing {
-    if (!self.media || !self.videoID.length) return;
+    if (!self.playbackStarted || !self.media || !self.videoID.length) return;
     double seconds = CMTimeGetSeconds(self.player.currentTime);
-    if (!isfinite(seconds) || seconds < 3) return;
+    if (!isfinite(seconds) || seconds < 3 || fabs(seconds - self.initialPosition) < 1) return;
     double duration = CMTimeGetSeconds(self.player.currentItem.duration);
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *key = self.progressKey ?: ProgressKey;
@@ -1670,9 +1671,12 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:NULL];
     AVPlayerViewController *controller = [AVPlayerViewController new];
     controller.player = [AVPlayer playerWithURL:url];
+    controller.showsPlaybackControls = NO;
     PlayerControls *player = [PlayerControls new];
     player.video = controller;
-    void (^resumeWhenReady)(void) = nil;
+    double resumeSeconds = 0;
+    double resumePercent = 0;
+    __weak ResumePlayer *resumeTracker = nil;
     __weak Screen *trackSource = self;
     player.showTracks = ^(PlayerControls *active) { [trackSource showTracksOnPlayer:active]; };
     if ([self.media[@"type"] isEqual:@"series"]) {
@@ -1749,33 +1753,23 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:tracker.progressKey];
         NSArray *remote = traktResume ? settings.traktProgress : settings.cloudProgress;
         NSDictionary *latest = LatestResumeItems(progress, remote)[self.videoID];
-        double seconds = latest ? [latest[@"resumeSeconds"] doubleValue] : self.resumeSeconds;
-        tracker.lastSentPosition = seconds;
-        tracker.initialPosition = seconds;
+        resumeSeconds = latest ? [latest[@"resumeSeconds"] doubleValue] : self.resumeSeconds;
+        resumePercent = [latest[@"resumePercent"] doubleValue];
+        resumeTracker = tracker;
         __weak ResumePlayer *weakPlayer = tracker;
-        double percent = [latest[@"resumePercent"] doubleValue];
-        if (percent > 0) {
-            resumeWhenReady = ^{
-                ResumePlayer *active = weakPlayer;
-                double duration = CMTimeGetSeconds(active.player.currentItem.duration);
-                double target = isfinite(duration) && duration > 0 ? duration * percent / 100.0 : seconds;
-                if (target <= 0) return;
-                active.initialPosition = target;
-                active.lastSentPosition = target;
-                [active.player seekToTime:CMTimeMakeWithSeconds(target, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-            };
-        } else if (seconds > 0) {
-            [controller.player seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
-        }
         tracker.observer = [controller.player addPeriodicTimeObserverForInterval:CMTimeMake(10, 1)
             queue:dispatch_get_main_queue() usingBlock:^(CMTime time) { [weakPlayer savePositionForClosing:NO]; }];
     }
     player.modalPresentationStyle = UIModalPresentationFullScreen;
     NSURL *segmentsURL = SegmentURL(Text(self.media[@"id"]), Text(self.media[@"type"]), self.seasonNumber, self.episodeNumber);
     [self presentViewController:player animated:YES completion:^{
-        ShowPlaybackStartup(controller, player, Text(self.media[@"name"]), resumeWhenReady);
+        ShowPlaybackStartup(controller, player, Text(self.media[@"name"]), resumeSeconds, resumePercent, ^(double startPosition) {
+            ResumePlayer *tracker = resumeTracker;
+            tracker.initialPosition = startPosition;
+            tracker.lastSentPosition = startPosition;
+            tracker.playbackStarted = YES;
+        });
         if (cues.count) ShowSubtitleOverlay(controller, cues);
-        [controller.player play];
         if (segmentsURL) {
             __weak PlayerControls *weakPlayer = player;
             GetJSON(segmentsURL, ^(NSDictionary *response) { weakPlayer.segments = PlaybackSegments(response); });

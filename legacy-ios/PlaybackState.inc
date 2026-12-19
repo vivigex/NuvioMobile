@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #import <Foundation/Foundation.h>
+#include <math.h>
+
+static double PlaybackResumeTarget(double savedSeconds, double percent, double duration) {
+    BOOL hasDuration = isfinite(duration) && duration > 0;
+    double target = hasDuration && isfinite(percent) && percent > 0 && percent < 100
+        ? duration * percent / 100.0 : savedSeconds;
+    if (!isfinite(target) || target <= 0 || (hasDuration && target >= duration)) return 0;
+    return target;
+}
 
 typedef NS_ENUM(NSInteger, PlaybackStartupState) {
     PlaybackStartupWaiting,
