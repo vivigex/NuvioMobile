@@ -246,6 +246,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.tableView.backgroundColor = UIColor.blackColor;
+    self.tableView.separatorColor = [UIColor colorWithWhite:0.19 alpha:1];
     self.tableView.tableFooterView = [UIView new];
     self.tableView.rowHeight = 62;
     if ([self.mode isEqualToString:@"home"]) {

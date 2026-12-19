@@ -9,9 +9,9 @@
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>NuvioLegacy</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.4.2</string>
+    <key>CFBundleShortVersionString</key><string>0.4.3</string>
     <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
-    <key>CFBundleVersion</key><string>12</string>
+    <key>CFBundleVersion</key><string>13</string>
     <!-- Public client configuration from NuvioMedia/self-host/.env.example. -->
     <key>NuvioPublishableKey</key><string>sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN</string>
     <key>LSRequiresIPhoneOS</key><true/>

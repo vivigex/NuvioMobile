@@ -145,6 +145,8 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (copy) NSArray *loadedAddons;
 @property (copy) NSArray *profileLibrary;
 @property BOOL attemptedRememberedProfile;
+@property NSInteger libraryType;
+@property BOOL alphabeticalLibrary;
 @end
 
 @implementation Browse
@@ -222,9 +224,7 @@ static NSArray *Titles(id entries, NSString *type) {
             [self displayCloudLibrary];
             return;
         }
-        NSArray *items = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
-        if (items.count) [self shelf:@"Enregistrés sur cet iPad" items:items];
-        else [self message:@"Enregistre un titre depuis sa fiche pour le retrouver ici."];
+        [self displayCloudLibrary];
         if (AccountConnected() && !self.attemptedRememberedProfile) [self restoreProfile];
     }
 }
@@ -323,15 +323,55 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)displayCloudLibrary {
     [self clearResults];
-    UIButton *history = [UIButton buttonWithType:UIButtonTypeSystem];
-    [history setTitle:@"Historique Nuvio Cloud" forState:UIControlStateNormal];
-    [history addTarget:self action:@selector(openWatchHistory) forControlEvents:UIControlEventTouchUpInside];
-    [self.stack addArrangedSubview:history];
+    if (self.settings.cloudProfile) {
+        UIButton *history = [UIButton buttonWithType:UIButtonTypeSystem];
+        [history setTitle:@"Historique Nuvio Cloud" forState:UIControlStateNormal];
+        [history addTarget:self action:@selector(openWatchHistory) forControlEvents:UIControlEventTouchUpInside];
+        [self.stack addArrangedSubview:history];
+    }
     NSArray *local = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
-    if (local.count) [self shelf:@"Enregistrés sur cet iPad" items:local];
-    if (self.profileLibrary.count) [self shelf:@"Bibliothèque Nuvio Cloud" items:self.profileLibrary];
-    else [self message:@"Aucun titre dans la bibliothèque Nuvio de ce profil."];
-    if (self.settings.cloudProgress.count) [self shelf:@"Continuer à regarder · Cloud" items:self.settings.cloudProgress];
+    NSArray *cloud = self.settings.cloudProfile ? self.profileLibrary : @[];
+    if (local.count || cloud.count) {
+        UISegmentedControl *types = [[UISegmentedControl alloc] initWithItems:@[@"Tout", @"Films", @"Séries"]];
+        types.selectedSegmentIndex = self.libraryType;
+        types.accessibilityLabel = @"Type de titre";
+        [types addTarget:self action:@selector(filterLibrary:) forControlEvents:UIControlEventValueChanged];
+        [self.stack addArrangedSubview:types];
+        UIButton *sort = [UIButton buttonWithType:UIButtonTypeSystem];
+        [sort setTitle:self.alphabeticalLibrary ? @"Trier par ordre d’ajout" : @"Trier par titre" forState:UIControlStateNormal];
+        sort.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        [sort addTarget:self action:@selector(sortLibrary) forControlEvents:UIControlEventTouchUpInside];
+        [self.stack addArrangedSubview:sort];
+        NSArray *localResults = [self filterTitles:local];
+        NSArray *cloudResults = [self filterTitles:cloud];
+        if (localResults.count) [self shelf:@"Enregistrés sur cet iPad" items:localResults];
+        if (cloudResults.count) [self shelf:@"Bibliothèque Nuvio Cloud" items:cloudResults];
+        if (!localResults.count && !cloudResults.count) [self message:@"Aucun titre de ce type."];
+    } else {
+        [self message:self.settings.cloudProfile ? @"La bibliothèque de ce profil est vide." : @"Enregistre un titre depuis sa fiche pour le retrouver ici."];
+    }
+    if (self.settings.cloudProfile && self.settings.cloudProgress.count) {
+        [self shelf:@"Continuer à regarder · Cloud" items:self.settings.cloudProgress];
+    }
+}
+- (NSArray *)filterTitles:(NSArray *)titles {
+    NSArray *filtered = titles ?: @[];
+    if (self.libraryType != 0) {
+        NSString *type = self.libraryType == 1 ? @"movie" : @"series";
+        filtered = [filtered filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"type == %@", type]];
+    }
+    if (!self.alphabeticalLibrary) return filtered;
+    return [filtered sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [Text(a[@"name"]) localizedCaseInsensitiveCompare:Text(b[@"name"])];
+    }];
+}
+- (void)filterLibrary:(UISegmentedControl *)sender {
+    self.libraryType = sender.selectedSegmentIndex;
+    [self displayCloudLibrary];
+}
+- (void)sortLibrary {
+    self.alphabeticalLibrary = !self.alphabeticalLibrary;
+    [self displayCloudLibrary];
 }
 - (void)openWatchHistory {
     NSNumber *profile = self.settings.cloudProfile;
