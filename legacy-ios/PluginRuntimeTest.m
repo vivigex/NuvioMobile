@@ -15,6 +15,8 @@ int main(void) {
         assert(PluginArgumentsForTypes(args, @[@"Movie"]) == nil);
         assert(PluginArgumentsForTypes(args, @[@"TV"]) == args);
         NSArray *seriesArgs = PluginArgumentsForTypes(args, @[@"tv", @"Series"]);
+        NSArray *order = PluginProviderOrder(@[@[@"A1", @"A2", @"A3"], @[], @[@"B1", @"B2"], @[@"C1"]]);
+        assert(([order isEqual:@[@"A1", @"B1", @"C1", @"A2", @"B2", @"A3"]]));
         assert(([seriesArgs isEqual:@[@"42", @"series", @2, @3]]));
         assert(PluginSameOrigin([NSURL URLWithString:@"https://my-addon.invalid:443/media"], origin));
         assert(!PluginSameOrigin([NSURL URLWithString:@"https://my-addon.invalid.evil.invalid/media"], origin));

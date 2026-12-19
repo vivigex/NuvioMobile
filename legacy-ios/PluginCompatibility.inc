@@ -28,3 +28,15 @@ static NSArray *PluginArgumentsForTypes(NSArray *args, NSArray *types) {
     }
     return matches ? args : nil;
 }
+
+static NSArray *PluginProviderOrder(NSArray<NSArray *> *repositories) {
+    NSMutableArray *ordered = [NSMutableArray array];
+    NSUInteger longest = 0;
+    for (NSArray *providers in repositories) longest = MAX(longest, providers.count);
+    for (NSUInteger index = 0; index < longest; index++) {
+        for (NSArray *providers in repositories) {
+            if (index < providers.count) [ordered addObject:providers[index]];
+        }
+    }
+    return ordered;
+}

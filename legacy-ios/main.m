@@ -173,6 +173,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSString *cloudSelection;
 @property (weak) Screen *settings;
 @property (copy) NSString *status;
+@property (copy) NSString *pluginSearchID;
 @end
 
 @implementation Screen
@@ -625,6 +626,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     }
     Screen *screen = [self.mode isEqualToString:@"pluginStreams"] ? self :
         [self openScreen:@"Sources des plugins" mode:@"pluginStreams"];
+    if (series) screen.title = [NSString stringWithFormat:@"Sources · S%@ E%@", self.seasonNumber, self.episodeNumber];
     screen.videoID = self.videoID;
     screen.resourceType = self.resourceType;
     screen.media = self.media;
@@ -632,17 +634,25 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     screen.episodeNumber = self.episodeNumber;
     screen.resumeSeconds = self.resumeSeconds;
     [screen updateRows:@[] status:@"Recherche des sources…"];
+    NSString *searchID = NSUUID.UUID.UUIDString;
+    screen.pluginSearchID = searchID;
+    __weak Screen *weakScreen = screen;
     NSArray *args = @[tmdb, series ? @"tv" : @"movie", self.seasonNumber ?: NSNull.null, self.episodeNumber ?: NSNull.null];
     NSDictionary *hostPermissions = [settings.pluginHostPermissions copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSString *emptyStatus = nil;
-        NSArray *rows = CompatiblePluginSources(repositories, args, hostPermissions, &emptyStatus);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (![screen.cloudSelection isEqual:settings.cloudSelection]) {
-                [screen updateRows:@[] status:@"Le profil Cloud a changé."];
-                return;
-            }
-            [screen updateRows:rows status:emptyStatus];
+        SearchPluginSources(repositories, args, hostPermissions, ^BOOL{
+            return ![weakScreen.pluginSearchID isEqual:searchID];
+        }, ^(NSArray *rows, NSString *status) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                Screen *active = weakScreen;
+                if (![active.pluginSearchID isEqual:searchID]) return;
+                if (![active.cloudSelection isEqual:settings.cloudSelection]) {
+                    active.pluginSearchID = nil;
+                    [active updateRows:@[] status:@"Le profil Cloud a changé."];
+                    return;
+                }
+                [active updateRows:rows status:status];
+            });
         });
     });
 }
