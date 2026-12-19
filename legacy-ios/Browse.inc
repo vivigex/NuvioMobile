@@ -323,11 +323,48 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)displayCloudLibrary {
     [self clearResults];
+    UIButton *history = [UIButton buttonWithType:UIButtonTypeSystem];
+    [history setTitle:@"Historique Nuvio Cloud" forState:UIControlStateNormal];
+    [history addTarget:self action:@selector(openWatchHistory) forControlEvents:UIControlEventTouchUpInside];
+    [self.stack addArrangedSubview:history];
     NSArray *local = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
     if (local.count) [self shelf:@"Enregistrés sur cet iPad" items:local];
     if (self.profileLibrary.count) [self shelf:@"Bibliothèque Nuvio Cloud" items:self.profileLibrary];
     else [self message:@"Aucun titre dans la bibliothèque Nuvio de ce profil."];
     if (self.settings.cloudProgress.count) [self shelf:@"Continuer à regarder · Cloud" items:self.settings.cloudProgress];
+}
+- (void)openWatchHistory {
+    NSNumber *profile = self.settings.cloudProfile;
+    if (!profile || !AccountConnected()) return;
+    NSString *selection = self.settings.cloudSelection;
+    Screen *history = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    history.title = @"Historique";
+    history.mode = @"history";
+    history.status = @"Chargement…";
+    [self.navigationController pushViewController:history animated:YES];
+    ProfileRequest(@"sync_pull_watched_items", @{@"p_profile_id":profile, @"p_page":@1, @"p_page_size":@100}, ^(id result) {
+        if (![selection isEqual:self.settings.cloudSelection]) {
+            [history updateRows:@[] status:@"Le profil a changé."];
+            return;
+        }
+        NSMutableArray *rows = [NSMutableArray array];
+        NSDateFormatter *formatter = [NSDateFormatter new];
+        formatter.dateStyle = NSDateFormatterMediumStyle;
+        formatter.timeStyle = NSDateFormatterNoStyle;
+        for (id item in List(result)) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSString *title = Text(item[@"title"]);
+            if (!title.length) title = Text(item[@"content_id"]);
+            if (!title.length) continue;
+            if ([item[@"season"] isKindOfClass:NSNumber.class] && [item[@"episode"] isKindOfClass:NSNumber.class]) {
+                title = [NSString stringWithFormat:@"%@ · S%@ E%@", title, item[@"season"], item[@"episode"]];
+            }
+            NSNumber *epoch = [item[@"watched_at"] isKindOfClass:NSNumber.class] ? item[@"watched_at"] : nil;
+            NSString *date = epoch ? [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:epoch.doubleValue / 1000.0]] : @"";
+            [rows addObject:@{@"name":title, @"detail":date}];
+        }
+        [history updateRows:rows status:[result isKindOfClass:NSArray.class] ? @"Aucun titre dans l’historique." : @"Historique indisponible."];
+    });
 }
 - (void)readCloudProgress:(NSDictionary *)profile library:(NSArray *)library generation:(NSUInteger)generation {
     ProfileRequest(@"sync_pull_watch_progress", @{@"p_profile_id":profile[@"profile_index"], @"p_limit":@24}, ^(id result) {

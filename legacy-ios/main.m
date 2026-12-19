@@ -411,6 +411,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         NSString *type = self.media[@"type"];
         NSString *contentID = self.media[@"id"];
         NSString *videoID = self.videoID;
+        NSString *watchTitle = Text(self.media[@"name"]);
         NSNumber *season = self.seasonNumber;
         NSNumber *episode = self.episodeNumber;
         if (settings.cloudProfile && selection.length && contentID.length &&
@@ -426,7 +427,17 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                     entry[@"season"] = season;
                     entry[@"episode"] = episode;
                 }
-                ProfileRequest(@"sync_push_watch_progress", @{@"p_profile_id":current.cloudProfile, @"p_entries":@[entry]}, ^(id result) {});
+                NSNumber *profile = current.cloudProfile;
+                ProfileRequest(@"sync_push_watch_progress", @{@"p_profile_id":profile, @"p_entries":@[entry]}, ^(id result) {
+                    if (!result || elapsed < duration - 2 || ![selection isEqual:weakSettings.cloudSelection]) return;
+                    NSMutableDictionary *watched = [@{@"content_id":contentID, @"content_type":type,
+                        @"title":watchTitle, @"watched_at":entry[@"last_watched"]} mutableCopy];
+                    if (season && episode) {
+                        watched[@"season"] = season;
+                        watched[@"episode"] = episode;
+                    }
+                    ProfileRequest(@"sync_push_watched_items", @{@"p_profile_id":profile, @"p_items":@[watched]}, ^(id response) {});
+                });
             };
         }
         static char trackerKey;
