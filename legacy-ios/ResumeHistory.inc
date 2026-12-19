@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #import <Foundation/Foundation.h>
 
+static NSString *ProfileStorageScope(NSDictionary *profile, NSString *accountLink) {
+    id identifier = profile[@"id"];
+    NSUUID *profileID = [identifier isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:identifier] : nil;
+    if (profileID) return [@"profile." stringByAppendingString:profileID.UUIDString];
+    id index = profile[@"profile_index"];
+    if (![index isKindOfClass:NSNumber.class] || !accountLink.length) return nil;
+    return [NSString stringWithFormat:@"link.%@.%@", accountLink, index];
+}
+
+static NSString *ProfileStorageKey(NSString *key, NSString *scope) {
+    return scope.length ? [NSString stringWithFormat:@"%@.%@", key, scope] : key;
+}
+
 static NSDate *ResumeDate(NSDictionary *item) {
     id date = item[@"resumeDate"];
     return [date isKindOfClass:NSDate.class] ? date : NSDate.distantPast;

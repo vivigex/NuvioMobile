@@ -3,6 +3,17 @@
 
 int main(void) {
     @autoreleasepool {
+        NSString *firstProfile = @"92a6bd6a-1248-43b0-bde2-203294fdf001";
+        NSString *secondProfile = @"92a6bd6a-1248-43b0-bde2-203294fdf002";
+        NSString *firstScope = ProfileStorageScope(@{@"id":firstProfile, @"profile_index":@1}, @"link-one");
+        NSCAssert([firstScope isEqual:ProfileStorageScope(@{@"id":firstProfile, @"profile_index":@2}, @"link-two")],
+                  @"A stable cloud profile keeps its local data when the link or index changes");
+        NSCAssert(![ProfileStorageKey(@"progress", firstScope) isEqual:
+            ProfileStorageKey(@"progress", ProfileStorageScope(@{@"id":secondProfile, @"profile_index":@1}, @"link-one"))],
+            @"Different profiles never read each other's local progress");
+        NSCAssert(![ProfileStorageScope(@{@"profile_index":@1}, @"link-one") isEqual:
+            ProfileStorageScope(@{@"profile_index":@1}, @"link-two")], @"An index alone is scoped to the current account link");
+        NSCAssert([ProfileStorageKey(@"progress", nil) isEqual:@"progress"], @"Keep legacy local data available to the guest");
         NSDate *early = [NSDate dateWithTimeIntervalSince1970:100];
         NSDate *late = [NSDate dateWithTimeIntervalSince1970:200];
         NSDictionary *local = @{

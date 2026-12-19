@@ -97,6 +97,8 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 }
 
 static NSString *const ProgressKey = @"NuvioLocalProgress";
+static NSString *const SavedTitles = @"NuvioSavedTitles";
+static NSString *const AccountLinkKey = @"NuvioLocalAccountLink";
 static NSString *const TraktProgressKey = @"NuvioLocalTraktProgress";
 static NSString *const ResumeProviderKey = @"NuvioResumeProvider";
 static NSString *const ResumeProviderDidChange = @"NuvioResumeProviderDidChange";
@@ -281,6 +283,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property BOOL syncingWatched;
 @property (copy) NSNumber *cloudProfile;
 @property (copy) NSString *cloudSelection;
+@property (copy) NSString *profileStorageScope;
 @property (weak) Screen *settings;
 @property (copy) NSString *status;
 @property (copy) NSString *pluginSearchID;
@@ -1148,6 +1151,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
             if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) != errSecSuccess) return;
             [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:AccountLinkKey];
             settings.cloudAddons = nil;
             settings.cloudPlugins = nil;
             NSMutableDictionary *permissions = ReadPluginPermissions();
@@ -1162,6 +1166,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             [settings resetCloudWatched];
             settings.cloudProfile = nil;
             settings.cloudSelection = nil;
+            settings.profileStorageScope = nil;
             [settings restorePluginPermissions];
             [settings reloadHome];
             if ([self.mode isEqual:@"setup"]) [self reloadSetup];
@@ -1677,7 +1682,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     if (self.videoID && self.media) {
         ResumePlayer *tracker = [ResumePlayer new];
         BOOL traktResume = UsesTraktResume();
-        tracker.progressKey = traktResume ? TraktProgressKey : ProgressKey;
+        tracker.progressKey = traktResume ? TraktProgressKey : ProfileStorageKey(ProgressKey, self.settings.profileStorageScope);
         NSMutableDictionary *progressMedia = [self.media mutableCopy];
         if (self.seasonNumber) progressMedia[@"season"] = self.seasonNumber;
         if (self.episodeNumber) progressMedia[@"episode"] = self.episodeNumber;
@@ -1919,17 +1924,26 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     } else if ([action isEqualToString:@"cloudBookmark"]) {
         [self toggleCloudLibraryItem:row[@"item"]];
     } else if ([action isEqualToString:@"bookmark"]) {
+        if (!SameSourceSession(self, self.settings)) {
+            [self notice:@"Le profil a changé. Ouvre à nouveau la fiche du titre."];
+            return;
+        }
         NSDictionary *item = row[@"item"];
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        NSMutableArray *items = [List([defaults objectForKey:@"NuvioSavedTitles"]) mutableCopy];
+        NSString *storageKey = ProfileStorageKey(SavedTitles, self.settings.profileStorageScope);
+        NSMutableArray *items = [List([defaults objectForKey:storageKey]) mutableCopy];
         NSUInteger found = [items indexOfObjectPassingTest:^BOOL(NSDictionary *saved, NSUInteger idx, BOOL *stop) {
             return [saved[@"id"] isEqual:item[@"id"]] && [saved[@"type"] isEqual:item[@"type"]];
         }];
         if (found == NSNotFound) [items insertObject:item atIndex:0];
         else [items removeObjectAtIndex:found];
-        [defaults setObject:items forKey:@"NuvioSavedTitles"];
+        [defaults setObject:items forKey:storageKey];
         [self notice:found == NSNotFound ? @"Titre enregistré sur cet iPad." : @"Titre retiré de cet iPad."];
     } else if ([action isEqualToString:@"toggleWatched"]) {
+        if (!SameSourceSession(self, self.settings)) {
+            [self notice:@"Le profil a changé. Ouvre à nouveau la fiche du titre."];
+            return;
+        }
         if (self.cloudSelection.length) {
             [self toggleCloudWatched:row[@"item"]];
             return;

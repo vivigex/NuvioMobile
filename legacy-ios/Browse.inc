@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Included after Screen to reuse the existing add-on browser and native player.
-static NSString *const SavedTitles = @"NuvioSavedTitles";
 static NSString *const RecentSearches = @"NuvioRecentSearches";
 static NSString *const CloudBrowseDidUpdate = @"NuvioCloudBrowseDidUpdate";
 
@@ -154,6 +153,7 @@ static NSArray *Titles(id entries, NSString *type) {
 @property BOOL loadingCloudProfile;
 @property (copy) NSString *progressRequest;
 @property (copy) NSString *traktResumeRequest;
+@property (copy) NSString *searchStorageScope;
 @property (strong) UIView *resumeStatus;
 @property NSInteger libraryType;
 @property BOOL alphabeticalLibrary;
@@ -190,6 +190,7 @@ static NSArray *Titles(id entries, NSString *type) {
     ]];
     if (self.page == 1) {
         self.search = [UISearchBar new];
+        self.searchStorageScope = self.settings.profileStorageScope;
         self.search.barStyle = UIBarStyleBlack;
         self.search.placeholder = @"Rechercher des films, séries…";
         self.search.delegate = self;
@@ -244,6 +245,14 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (self.page == 1 && self.searchStorageScope != self.settings.profileStorageScope &&
+        ![self.searchStorageScope isEqual:self.settings.profileStorageScope]) {
+        self.searchStorageScope = self.settings.profileStorageScope;
+        self.search.text = @"";
+        self.generation++;
+        [self clearResults];
+        [self showRecentSearches];
+    }
     if (self.page == 0) {
         for (NSURL *url in self.resumeMetadata.allKeys) {
             if (!self.resumeMetadata[url].count) [self.resumeMetadata removeObjectForKey:url];
@@ -352,6 +361,12 @@ static NSArray *Titles(id entries, NSString *type) {
     [self.settings restorePluginPermissions];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *accountLink = [defaults stringForKey:AccountLinkKey];
+    if (!accountLink.length) {
+        accountLink = NSUUID.UUID.UUIDString;
+        [defaults setObject:accountLink forKey:AccountLinkKey];
+    }
+    self.settings.profileStorageScope = ProfileStorageScope(profile, accountLink);
     if ([profile[@"pin_enabled"] isEqual:@NO]) [defaults setObject:profile[@"profile_index"] forKey:@"NuvioRememberedProfile"];
     else [defaults removeObjectForKey:@"NuvioRememberedProfile"];
     [self clearResults];
@@ -423,7 +438,8 @@ static NSArray *Titles(id entries, NSString *type) {
         [history addTarget:self action:@selector(openWatchHistory) forControlEvents:UIControlEventTouchUpInside];
         [self.stack addArrangedSubview:history];
     }
-    NSArray *local = List([NSUserDefaults.standardUserDefaults objectForKey:SavedTitles]);
+    NSString *savedKey = ProfileStorageKey(SavedTitles, self.settings.profileStorageScope);
+    NSArray *local = List([NSUserDefaults.standardUserDefaults objectForKey:savedKey]);
     NSArray *cloud = self.settings.cloudProfile ? self.settings.cloudLibrary : @[];
     if (local.count || cloud.count) {
         UISegmentedControl *types = [[UISegmentedControl alloc] initWithItems:@[@"Tout", @"Films", @"Séries"]];
@@ -795,7 +811,8 @@ static NSArray *Titles(id entries, NSString *type) {
         self.resumeStatus = status;
         [self.stack insertArrangedSubview:status atIndex:0];
     }
-    NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:trakt ? TraktProgressKey : ProgressKey];
+    NSString *progressKey = trakt ? TraktProgressKey : ProfileStorageKey(ProgressKey, self.settings.profileStorageScope);
+    NSDictionary *progress = [NSUserDefaults.standardUserDefaults dictionaryForKey:progressKey];
     NSArray *remote = trakt ? self.settings.traktProgress : self.settings.cloudProgress;
     NSArray *items = [self homeResumeItems:LatestResumeItems(progress, remote)];
     if (!items.count) return;
@@ -822,11 +839,12 @@ static NSArray *Titles(id entries, NSString *type) {
     NSString *term = [bar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!term.length) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSMutableArray *recents = [List([defaults objectForKey:RecentSearches]) mutableCopy];
+    NSString *storageKey = ProfileStorageKey(RecentSearches, self.settings.profileStorageScope);
+    NSMutableArray *recents = [List([defaults objectForKey:storageKey]) mutableCopy];
     [recents removeObject:term];
     [recents insertObject:term atIndex:0];
     if (recents.count > 10) [recents removeLastObject];
-    [defaults setObject:recents forKey:RecentSearches];
+    [defaults setObject:recents forKey:storageKey];
     [self loadCatalogs:term];
 }
 - (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
@@ -835,7 +853,8 @@ static NSArray *Titles(id entries, NSString *type) {
     if (!text.length) [self showRecentSearches];
 }
 - (void)showRecentSearches {
-    NSArray *recents = List([NSUserDefaults.standardUserDefaults objectForKey:RecentSearches]);
+    NSString *storageKey = ProfileStorageKey(RecentSearches, self.settings.profileStorageScope);
+    NSArray *recents = List([NSUserDefaults.standardUserDefaults objectForKey:storageKey]);
     if (!recents.count) return;
     [self message:@"Recherches récentes"];
     for (NSString *term in recents) {
@@ -862,9 +881,10 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)removeRecent:(UIButton *)button {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSMutableArray *recents = [List([defaults objectForKey:RecentSearches]) mutableCopy];
+    NSString *storageKey = ProfileStorageKey(RecentSearches, self.settings.profileStorageScope);
+    NSMutableArray *recents = [List([defaults objectForKey:storageKey]) mutableCopy];
     [recents removeObject:button.accessibilityIdentifier];
-    [defaults setObject:recents forKey:RecentSearches];
+    [defaults setObject:recents forKey:storageKey];
     [self clearResults];
     [self showRecentSearches];
 }
@@ -1109,7 +1129,7 @@ static NSArray *Titles(id entries, NSString *type) {
         NSString *summary = Text(meta[@"description"]);
         if (summary.length) [rows addObject:@{@"name":summary}];
         [rows addObject:@{@"name":@"Enregistrer ou retirer de la bibliothèque", @"action":@"bookmark", @"item":item}];
-        BOOL watched = [[[NSUserDefaults.standardUserDefaults dictionaryForKey:WatchedTitlesKey]
+        BOOL watched = !screen.cloudSelection.length && [[[NSUserDefaults.standardUserDefaults dictionaryForKey:WatchedTitlesKey]
             objectForKey:WatchKey(item)] boolValue];
         [rows addObject:@{@"name":watched ? @"Déjà vu · Retirer le marquage" : @"Marquer comme déjà vu",
             @"action":@"toggleWatched", @"item":item}];
