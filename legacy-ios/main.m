@@ -99,6 +99,7 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
 #import "Downloads.inc"
 #import "Trakt.inc"
 #import "Subtitles.inc"
+#import "PluginSources.inc"
 
 static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSString *name = Text(manifest[@"name"]);
@@ -165,6 +166,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray<NSDictionary *> *addons;
 @property (copy) NSArray<NSDictionary *> *cloudAddons;
 @property (copy) NSArray<NSDictionary *> *cloudPlugins;
+@property (strong) NSMutableSet<NSString *> *enabledPluginURLs;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
 @property (copy) NSNumber *cloudProfile;
 @property (copy) NSString *cloudSelection;
@@ -565,9 +567,76 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [rows addObject:@{@"name":addon[@"name"], @"detail":subtitles ? @"Extension · sous-titres" : @"Extension Cloud"}];
     }
     for (NSDictionary *plugin in self.cloudPlugins) {
-        [rows addObject:@{@"name":plugin[@"name"], @"detail":@"Dépôt de plugins · exécution indisponible sur cette version"}];
+        BOOL enabled = [self.enabledPluginURLs containsObject:plugin[@"url"]];
+        [rows addObject:@{@"name":plugin[@"name"], @"detail":enabled ? @"Plugin autorisé pour cette session" : @"Plugin · toucher pour autoriser",
+            @"action":@"authorizePlugin", @"plugin":plugin}];
     }
+    screen.settings = self;
+    screen.cloudSelection = self.cloudSelection;
     [screen updateRows:rows status:@"Aucun élément Cloud chargé pour ce profil."];
+}
+
+- (void)authorizePlugin:(NSDictionary *)plugin {
+    Screen *settings = self.settings;
+    NSString *url = Text(plugin[@"url"]);
+    if (!url.length || ![self.cloudSelection isEqual:settings.cloudSelection]) return;
+    BOOL enabled = [settings.enabledPluginURLs containsObject:url];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:plugin[@"name"]
+        message:enabled ? @"Ce dépôt peut proposer des sources et des sous-titres." :
+            @"Autorise ce dépôt seulement si tu lui fais confiance. Il pourra exécuter des scripts pour chercher des sources."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:enabled ? @"Désactiver" : @"Autoriser pour cette session"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if (![self.cloudSelection isEqual:settings.cloudSelection]) return;
+            if (enabled) [settings.enabledPluginURLs removeObject:url];
+            else [settings.enabledPluginURLs addObject:url];
+            NSMutableArray *rows = [self.rows mutableCopy];
+            for (NSUInteger i = 0; i < rows.count; i++) {
+                NSDictionary *row = rows[i];
+                if (![row[@"plugin"][@"url"] isEqual:url]) continue;
+                NSMutableDictionary *updated = [row mutableCopy];
+                updated[@"detail"] = enabled ? @"Plugin · toucher pour autoriser" : @"Plugin autorisé pour cette session";
+                rows[i] = updated;
+            }
+            [self updateRows:rows status:nil];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)loadPluginSources {
+    Screen *settings = self.settings;
+    if (![self.cloudSelection isEqual:settings.cloudSelection]) return;
+    NSString *tmdb = PluginTMDB(self.media);
+    if (!tmdb.length) { [self notice:@"Le titre n’a pas d’identifiant TMDB utilisable par les plugins."]; return; }
+    NSMutableArray *repositories = [NSMutableArray array];
+    for (NSDictionary *plugin in settings.cloudPlugins) {
+        if ([settings.enabledPluginURLs containsObject:plugin[@"url"]]) [repositories addObject:plugin];
+    }
+    if (!repositories.count) { [self notice:@"Autorise un dépôt dans Paramètres → Extensions et plugins Cloud."]; return; }
+    BOOL series = [self.resourceType isEqual:@"series"];
+    if (series && (!self.seasonNumber || !self.episodeNumber)) {
+        [self notice:@"Choisis un épisode depuis la fiche de la série."];
+        return;
+    }
+    Screen *screen = [self openScreen:@"Sources des plugins" mode:@"pluginStreams"];
+    screen.videoID = self.videoID;
+    screen.resourceType = self.resourceType;
+    screen.media = self.media;
+    screen.seasonNumber = self.seasonNumber;
+    screen.episodeNumber = self.episodeNumber;
+    screen.resumeSeconds = self.resumeSeconds;
+    NSArray *args = @[tmdb, series ? @"tv" : @"movie", self.seasonNumber ?: NSNull.null, self.episodeNumber ?: NSNull.null];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray *rows = CompatiblePluginSources(repositories, args);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![screen.cloudSelection isEqual:settings.cloudSelection]) {
+                [screen updateRows:@[] status:@"Le profil Cloud a changé."];
+                return;
+            }
+            [screen updateRows:rows status:@"Aucune source HTTPS compatible fournie par les plugins."];
+        });
+    });
 }
 
 - (void)addAddon {
@@ -719,6 +788,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         });
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (screen.settings.cloudPlugins.count) {
+            [rows addObject:@{@"name":@"Chercher avec les plugins", @"detail":@"Dépôts autorisés du profil Nuvio", @"action":@"pluginSources"}];
+        }
         [screen updateRows:rows status:failures ? @"Aucun lien direct trouvé. Certaines extensions sont injoignables." :
             @"Aucun lien direct HTTPS fourni pour ce film."];
     });
@@ -759,6 +831,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
                     self.cloudAddons = nil;
                     self.cloudPlugins = nil;
+                    [self.enabledPluginURLs removeAllObjects];
                     self.cloudProgress = nil;
                     self.cloudProfile = nil;
                     self.cloudSelection = nil;
@@ -793,6 +866,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self configureTrakt];
     } else if ([action isEqualToString:@"cloudProviders"]) {
         [self showCloudProviders];
+    } else if ([action isEqualToString:@"authorizePlugin"]) {
+        [self authorizePlugin:row[@"plugin"]];
+    } else if ([action isEqualToString:@"pluginSources"]) {
+        [self loadPluginSources];
     } else if ([action isEqualToString:@"downloads"]) {
         Screen *downloads = [self openScreen:@"Téléchargements" mode:@"downloads"];
         [downloads reloadDownloads];

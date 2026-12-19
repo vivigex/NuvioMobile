@@ -125,6 +125,9 @@ static NSArray *Titles(id entries, NSString *type) {
         for (NSString *key in @[@"name", @"id", @"poster", @"background", @"description", @"releaseInfo"]) {
             item[key] = Text(entry[key]);
         }
+        id tmdb = entry[@"moviedb_id"] ?: entry[@"tmdb_id"];
+        if ([tmdb isKindOfClass:NSNumber.class]) item[@"tmdbId"] = [tmdb stringValue];
+        else if (Text(tmdb).length) item[@"tmdbId"] = tmdb;
         [titles addObject:item];
     }
     return titles;
@@ -145,6 +148,7 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (copy) NSArray *loadedAddons;
 @property (copy) NSArray *profileLibrary;
 @property BOOL attemptedRememberedProfile;
+@property BOOL loadingCloudProfile;
 @property NSInteger libraryType;
 @property BOOL alphabeticalLibrary;
 @end
@@ -211,6 +215,8 @@ static NSArray *Titles(id entries, NSString *type) {
         [self refreshProgress];
     }
     if (self.page == 2) {
+        if (self.loadingCloudProfile && self.settings.cloudProfile) return;
+        self.loadingCloudProfile = NO;
         self.generation++;
         [self.cloudButton removeFromSuperview];
         self.cloudButton = nil;
@@ -284,9 +290,11 @@ static NSArray *Titles(id entries, NSString *type) {
     });
 }
 - (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
+    self.loadingCloudProfile = YES;
     self.settings.cloudProgress = nil;
     self.settings.cloudAddons = nil;
     self.settings.cloudPlugins = nil;
+    self.settings.enabledPluginURLs = [NSMutableSet set];
     self.profileLibrary = nil;
     self.settings.cloudProfile = profile[@"profile_index"];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;
@@ -299,8 +307,9 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items generation:(NSUInteger)generation {
     ProfileRequest(@"sync_pull_library", @{@"p_profile_id":profile[@"profile_index"], @"p_offset":@(offset), @"p_limit":@100}, ^(id result) {
-        if (generation != self.generation || !self.view.window) return;
+        if (generation != self.generation || !AccountConnected()) return;
         if (![result isKindOfClass:NSArray.class]) {
+            self.loadingCloudProfile = NO;
             [self clearResults];
             [self message:@"Bibliothèque Nuvio indisponible."];
             [self readCloudProgress:profile library:@[] generation:generation];
@@ -317,6 +326,7 @@ static NSArray *Titles(id entries, NSString *type) {
         if ([result count] == 100) {
             [self readLibrary:profile offset:offset + 100 items:items generation:generation];
         } else {
+            self.loadingCloudProfile = NO;
             self.profileLibrary = [items copy];
             [self displayCloudLibrary];
             [self readCloudProgress:profile library:items generation:generation];
@@ -523,8 +533,11 @@ static NSArray *Titles(id entries, NSString *type) {
         (long)profileID.integerValue];
     SignedAccountRequest(path, nil, ^(id result) {
         if (generation != self.generation || !AccountConnected()) return;
-        [self readCloudPlugins:profile generation:generation];
-        if (![result isKindOfClass:NSArray.class]) { [self message:@"Extensions Cloud indisponibles."]; return; }
+        if (![result isKindOfClass:NSArray.class]) {
+            [self message:@"Extensions Cloud indisponibles."];
+            [self readCloudPlugins:profile generation:generation];
+            return;
+        }
         NSMutableOrderedSet<NSURL *> *urls = [NSMutableOrderedSet orderedSet];
         for (id entry in result) {
             if (![entry isKindOfClass:NSDictionary.class] || [entry[@"enabled"] isEqual:@NO]) continue;
@@ -549,6 +562,7 @@ static NSArray *Titles(id entries, NSString *type) {
             [self.settings reloadHome];
             if (addons.count) [self message:[NSString stringWithFormat:@"%lu extension(s) Cloud disponible(s).", (unsigned long)addons.count]];
             if (urls.count != addons.count) [self message:@"Certaines extensions Cloud sont injoignables."];
+            [self readCloudPlugins:profile generation:generation];
         });
     });
 }
@@ -565,7 +579,7 @@ static NSArray *Titles(id entries, NSString *type) {
             if (!url) continue;
             NSString *name = Text(row[@"name"]);
             if (!name.length) name = url.host;
-            if (name.length) [plugins addObject:@{@"name":name}];
+            if (name.length) [plugins addObject:@{@"name":name, @"url":url.absoluteString}];
         }
         self.settings.cloudPlugins = plugins;
         [self.settings reloadHome];
@@ -877,6 +891,10 @@ static NSArray *Titles(id entries, NSString *type) {
     }
     GetJSON(Resource(manifest, @"meta", item[@"type"], item[@"id"]), ^(NSDictionary *json) {
         NSDictionary *meta = [json[@"meta"] isKindOfClass:NSDictionary.class] ? json[@"meta"] : @{};
+        id tmdb = meta[@"moviedb_id"] ?: meta[@"tmdb_id"];
+        if (!Text(media[@"tmdbId"]).length && [tmdb isKindOfClass:NSNumber.class]) media[@"tmdbId"] = [tmdb stringValue];
+        else if (!Text(media[@"tmdbId"]).length && Text(tmdb).length) media[@"tmdbId"] = tmdb;
+        screen.media = media;
         NSMutableArray *rows = [NSMutableArray array];
         NSString *summary = Text(meta[@"description"]);
         if (summary.length) [rows addObject:@{@"name":summary}];
