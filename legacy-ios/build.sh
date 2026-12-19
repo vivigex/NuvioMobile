@@ -15,7 +15,8 @@ sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" \
     -fobjc-arc -O2 -Werror=unguarded-availability -Werror=unguarded-availability-new \
     -Wl,-no_fixup_chains -framework UIKit -framework Foundation -framework AVKit \
-    -framework AVFoundation -framework CoreGraphics -framework CoreMedia -framework Security +    -framework AuthenticationServices "$source_dir/main.m" -o "$app/NuvioLegacy"
+    -framework AVFoundation -framework CoreGraphics -framework CoreMedia \
+    -framework Security -framework AuthenticationServices "$source_dir/main.m" -o "$app/NuvioLegacy"
 xcrun --sdk iphoneos ibtool --compile "$app/LaunchScreen.storyboardc" \
     --minimum-deployment-target 12.0 --target-device ipad "$source_dir/LaunchScreen.storyboard"
 cp "$source_dir/Info.plist" "$app/Info.plist"
