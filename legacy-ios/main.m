@@ -966,7 +966,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [settings saveAddons];
         if ([self.mode isEqual:@"sourcesSettings"]) [self reloadSourcesSettings];
         if ([self.mode isEqual:@"setup"]) [self reloadSetup];
-    }];
+    });
 }
 
 - (void)addAddon {
