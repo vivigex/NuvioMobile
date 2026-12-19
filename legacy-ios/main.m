@@ -155,7 +155,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @implementation Screen
 
 - (void)configureTrakt {
-    if (self.traktLogin) return;
+    if (self.traktLogin && !self.traktLogin.browserCallback) return;
     if (ReadTraktSession()) {
         UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Compte Trakt"
             message:@"Ta liste de suivi est disponible dans Bibliothèque." preferredStyle:UIAlertControllerStyleAlert];
@@ -689,6 +689,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @end
 
 @implementation AppDelegate
+- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    return HandleTraktBrowserURL(url);
+}
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     Screen *home = [[Screen alloc] initWithStyle:UITableViewStylePlain];
     home.title = @"Paramètres";

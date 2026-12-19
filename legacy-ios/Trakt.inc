@@ -106,8 +106,16 @@ static void TraktFetch(NSString *path, TraktResponse done) {
 @interface TraktLogin : NSObject
 @property (strong) ASWebAuthenticationSession *session;
 @property (weak) UIWindow *window;
+@property (copy) BOOL (^browserCallback)(NSURL *);
 - (void)start:(NSString *)client completion:(void (^)(NSString *))done;
 @end
+
+static __weak TraktLogin *PendingTraktBrowserLogin;
+
+static BOOL HandleTraktBrowserURL(NSURL *url) {
+    TraktLogin *login = PendingTraktBrowserLogin;
+    return login.browserCallback ? login.browserCallback(url) : NO;
+}
 
 @interface TraktLogin () <ASWebAuthenticationPresentationContextProviding>
 @end
@@ -132,30 +140,55 @@ static void TraktFetch(NSString *path, TraktResponse done) {
         [NSURLQueryItem queryItemWithName:@"code_challenge" value:challenge],
         [NSURLQueryItem queryItemWithName:@"code_challenge_method" value:@"S256"]];
     __weak TraktLogin *weakSelf = self;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:600];
+    BOOL (^finish)(NSURL *, BOOL) = ^BOOL(NSURL *callback, BOOL external) {
+        TraktLogin *login = weakSelf;
+        if (!login) return NO;
+        if (!callback) return NO;
+        NSURLComponents *result = [NSURLComponents componentsWithURL:callback resolvingAgainstBaseURL:NO];
+        if (![result.scheme isEqual:@"org.nuviolegacy.player"] || ![result.host isEqual:@"trakt"] ||
+            ![result.path isEqual:@"/callback"] || result.user || result.password || result.port) return NO;
+        NSMutableDictionary *parameters = [NSMutableDictionary dictionary];
+        for (NSURLQueryItem *item in result.queryItems) {
+            if (![@[@"code", @"state", @"error"] containsObject:item.name]) continue;
+            if (parameters[item.name]) return NO;
+            parameters[item.name] = item.value ?: @"";
+        }
+        if (![parameters[@"state"] isEqual:state]) return NO;
+        if (external && PendingTraktBrowserLogin != login) return NO;
+        login.browserCallback = nil;
+        if (external) PendingTraktBrowserLogin = nil;
+        if (deadline.timeIntervalSinceNow <= 0) { done(@"La connexion Trakt a expiré."); return YES; }
+        NSString *code = Text(parameters[@"code"]);
+        if (!code.length || parameters[@"error"]) { done(@"Autorisation Trakt annulée ou refusée."); return YES; }
+        TraktRequest(@"https://auth.trakt.tv", @"/oauth/token", client, nil,
+            @{@"grant_type":@"authorization_code", @"client_id":client, @"redirect_uri":TraktRedirectURI,
+              @"code":code, @"code_verifier":verifier},
+            ^(NSInteger status, id value, NSHTTPURLResponse *http) {
+                BOOL ok = status == 200 && StoreTraktSession(value, client, NO);
+                done(ok ? @"Compte Trakt connecté." : @"Trakt a refusé la connexion.");
+            });
+        return YES;
+    };
+    if (@available(iOS 13.0, *)) {
+        // The system authentication sheet is available on recent iPadOS versions.
+    } else {
+        PendingTraktBrowserLogin = self;
+        self.browserCallback = ^BOOL(NSURL *callback) { return finish(callback, YES); };
+        [UIApplication.sharedApplication openURL:url.URL options:@{} completionHandler:^(BOOL opened) {
+            if (!opened && PendingTraktBrowserLogin == weakSelf) {
+                weakSelf.browserCallback = nil;
+                PendingTraktBrowserLogin = nil;
+                done(@"Impossible d’ouvrir Safari pour Trakt.");
+            }
+        }];
+        return;
+    }
     self.session = [[ASWebAuthenticationSession alloc] initWithURL:url.URL callbackURLScheme:@"org.nuviolegacy.player"
         completionHandler:^(NSURL *callback, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 weakSelf.session = nil;
-                if (!callback) { done(@"Connexion Trakt interrompue."); return; }
-                NSURLComponents *result = [NSURLComponents componentsWithURL:callback resolvingAgainstBaseURL:NO];
-                NSString *code = nil;
-                NSString *returnedState = nil;
-                for (NSURLQueryItem *item in result.queryItems) {
-                    if ([item.name isEqual:@"code"]) code = item.value;
-                    if ([item.name isEqual:@"state"]) returnedState = item.value;
-                }
-                if (![result.scheme isEqual:@"org.nuviolegacy.player"] || ![result.host isEqual:@"trakt"] ||
-                    ![result.path isEqual:@"/callback"] || ![returnedState isEqual:state] || !code.length) {
-                    done(@"Réponse de connexion Trakt invalide.");
-                    return;
-                }
-                TraktRequest(@"https://auth.trakt.tv", @"/oauth/token", client, nil,
-                    @{@"grant_type":@"authorization_code", @"client_id":client, @"redirect_uri":TraktRedirectURI,
-                      @"code":code, @"code_verifier":verifier},
-                    ^(NSInteger status, id value, NSHTTPURLResponse *http) {
-                        BOOL ok = status == 200 && StoreTraktSession(value, client, NO);
-                        done(ok ? @"Compte Trakt connecté." : @"Trakt a refusé la connexion.");
-                    });
+                if (!finish(callback, NO)) done(callback ? @"Réponse de connexion Trakt invalide." : @"Connexion Trakt interrompue.");
             });
         }];
     if (@available(iOS 13.0, *)) self.session.presentationContextProvider = self;
