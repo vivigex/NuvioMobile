@@ -99,6 +99,7 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
 #import "Downloads.inc"
 #import "Trakt.inc"
 #import "Subtitles.inc"
+#import "PlaybackStartup.inc"
 #import "PluginSources.inc"
 
 static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
@@ -303,15 +304,18 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [self presentViewController:prompt animated:YES completion:^{ [download start:url]; }];
 }
 
-- (void)choosePlayback:(NSDictionary *)row {
-    NSURL *url = HTTPS(row[@"url"]);
-    BOOL hasSubtitles = List(row[@"subtitles"]).count > 0;
+- (BOOL)sourceHasSubtitles:(NSDictionary *)row {
+    if (List(row[@"subtitles"]).count) return YES;
     for (NSDictionary *addon in self.addons) {
-        if (self.videoID.length && SupportsSubtitles(addon[@"manifest"], self.resourceType ?: @"movie", self.videoID)) {
-            hasSubtitles = YES;
-            break;
-        }
+        if (self.videoID.length && SupportsSubtitles(addon[@"manifest"], self.resourceType ?: @"movie", self.videoID)) return YES;
     }
+    return NO;
+}
+
+- (void)choosePlayback:(NSDictionary *)row {
+    NSURL *url = HTTPS(Text(row[@"url"]));
+    if (!url) { [self notice:@"Cette source ne fournit pas de lien vidéo HTTPS valide."]; return; }
+    BOOL hasSubtitles = [self sourceHasSubtitles:row];
     if (!CanDownload(url) && !hasSubtitles) { [self play:url]; return; }
     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Source vidéo"
         message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -710,7 +714,13 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [self play:url cues:nil];
 }
 - (void)play:(NSURL *)url cues:(NSArray *)cues {
-    if (!url) return;
+    if (!url) { [self notice:@"Le lien vidéo est indisponible."]; return; }
+    UIViewController *presented = self.presentedViewController;
+    if ([presented isKindOfClass:UIAlertController.class]) {
+        [presented dismissViewControllerAnimated:YES completion:^{ [self play:url cues:cues]; }];
+        return;
+    }
+    if (presented) return;
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:NULL];
     AVPlayerViewController *controller = [AVPlayerViewController new];
     controller.player = [AVPlayer playerWithURL:url];
@@ -765,6 +775,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     }
     controller.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:controller animated:YES completion:^{
+        ShowPlaybackStartup(controller, Text(self.media[@"name"]));
         if (cues.count) ShowSubtitleOverlay(controller, cues);
         [controller.player play];
     }];
@@ -853,9 +864,18 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     cell.textLabel.text = row ? row[@"name"] : self.status;
     cell.textLabel.numberOfLines = row[@"action"] ? 2 : 0;
     cell.detailTextLabel.text = row[@"detail"];
-    cell.accessoryType = row[@"action"] ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    BOOL playable = [row[@"action"] isEqual:@"play"];
+    BOOL hasOptions = playable && (CanDownload(HTTPS(Text(row[@"url"]))) || [self sourceHasSubtitles:row]);
+    cell.accessoryType = hasOptions ? UITableViewCellAccessoryDetailButton :
+        (row[@"action"] && !playable ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone);
     cell.selectionStyle = row ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
     return cell;
+}
+
+- (void)tableView:(UITableView *)table accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)index {
+    if (index.row >= self.rows.count) return;
+    NSDictionary *row = self.rows[index.row];
+    if ([row[@"action"] isEqual:@"play"]) [self choosePlayback:row];
 }
 
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index {
@@ -931,7 +951,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     } else if ([action isEqualToString:@"streams"]) {
         [self openStreams:row];
     } else if ([action isEqualToString:@"play"]) {
-        [self choosePlayback:row];
+        [self play:HTTPS(Text(row[@"url"]))];
     } else if ([action isEqualToString:@"playSubtitle"]) {
         [self playWithSubtitle:HTTPS(row[@"url"])];
     } else if ([action isEqualToString:@"playWithoutSubtitle"]) {
