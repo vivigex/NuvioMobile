@@ -95,6 +95,11 @@ static BOOL ProvidesResource(NSDictionary *manifest, NSString *name, NSString *t
 }
 
 static NSString *const ProgressKey = @"NuvioLocalProgress";
+static NSString *const WatchedTitlesKey = @"NuvioManuallyWatchedTitles";
+
+static NSString *WatchKey(NSDictionary *item) {
+    return [NSString stringWithFormat:@"%@:%@", item[@"type"], item[@"id"]];
+}
 #import "Account.inc"
 #import "Downloads.inc"
 #import "Trakt.inc"
@@ -175,6 +180,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (weak) Screen *settings;
 @property (copy) NSString *status;
 @property (copy) NSString *pluginSearchID;
+@property (copy) NSArray *addonSourceRows;
+@property (copy) NSArray *pluginSourceRows;
+@property (copy) NSString *addonSourceStatus;
+@property (copy) NSString *pluginSourceStatus;
 @end
 
 @implementation Screen
@@ -613,6 +622,31 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)renderSources {
+    if (self.cloudSelection.length && ![self.cloudSelection isEqual:self.settings.cloudSelection]) {
+        [self updateRows:@[] status:@"Le profil Cloud a changé."];
+        return;
+    }
+    NSMutableArray *rows = [NSMutableArray arrayWithArray:self.addonSourceRows ?: @[]];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSDictionary *row in rows) {
+        if (row[@"url"]) [seen addObject:row[@"url"]];
+    }
+    for (NSDictionary *row in self.pluginSourceRows) {
+        if (!row[@"url"] || ![seen containsObject:row[@"url"]]) {
+            [rows addObject:row];
+            if (row[@"url"]) [seen addObject:row[@"url"]];
+        }
+    }
+    if (self.settings.enabledPluginURLs.count && PluginTMDB(self.media).length) {
+        [rows addObject:@{@"name":@"Relancer la recherche des plugins", @"action":@"pluginSources"}];
+    }
+    NSMutableArray *statuses = [NSMutableArray array];
+    if (self.addonSourceStatus.length) [statuses addObject:self.addonSourceStatus];
+    if (self.pluginSourceStatus.length) [statuses addObject:self.pluginSourceStatus];
+    [self updateRows:rows status:[statuses componentsJoinedByString:@"\n"]];
+}
+
 - (void)loadPluginSources {
     Screen *settings = self.settings;
     if (![self.cloudSelection isEqual:settings.cloudSelection]) return;
@@ -628,19 +662,12 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self notice:@"Choisis un épisode depuis la fiche de la série."];
         return;
     }
-    Screen *screen = [self.mode isEqualToString:@"pluginStreams"] ? self :
-        [self openScreen:@"Sources des plugins" mode:@"pluginStreams"];
-    if (series) screen.title = [NSString stringWithFormat:@"Sources · S%@ E%@", self.seasonNumber, self.episodeNumber];
-    screen.videoID = self.videoID;
-    screen.resourceType = self.resourceType;
-    screen.media = self.media;
-    screen.seasonNumber = self.seasonNumber;
-    screen.episodeNumber = self.episodeNumber;
-    screen.resumeSeconds = self.resumeSeconds;
-    [screen updateRows:@[] status:@"Recherche des sources…"];
+    self.pluginSourceRows = nil;
+    self.pluginSourceStatus = @"Recherche des plugins…";
+    [self renderSources];
     NSString *searchID = NSUUID.UUID.UUIDString;
-    screen.pluginSearchID = searchID;
-    __weak Screen *weakScreen = screen;
+    self.pluginSearchID = searchID;
+    __weak Screen *weakScreen = self;
     NSArray *args = @[tmdb, series ? @"tv" : @"movie", self.seasonNumber ?: NSNull.null, self.episodeNumber ?: NSNull.null];
     NSDictionary *hostPermissions = [settings.pluginHostPermissions copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -655,7 +682,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                     [active updateRows:@[] status:@"Le profil Cloud a changé."];
                     return;
                 }
-                [active updateRows:rows status:status];
+                active.pluginSourceRows = rows;
+                active.pluginSourceStatus = status;
+                [active renderSources];
             });
         });
     });
@@ -808,13 +837,19 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 }
 
 - (void)openStreams:(NSDictionary *)row {
-    Screen *screen = [self openScreen:row[@"name"] mode:@"streams"];
+    Screen *screen = [self openScreen:@"Sources" mode:@"streams"];
     screen.media = self.media;
     screen.videoID = row[@"id"];
     screen.resourceType = row[@"type"] ?: @"movie";
     screen.resumeSeconds = [row[@"resumeSeconds"] doubleValue];
     screen.seasonNumber = [row[@"season"] isKindOfClass:NSNumber.class] ? row[@"season"] : nil;
     screen.episodeNumber = [row[@"episode"] isKindOfClass:NSNumber.class] ? row[@"episode"] : nil;
+    if (screen.seasonNumber && screen.episodeNumber) {
+        screen.title = [NSString stringWithFormat:@"Sources · S%@ E%@", screen.seasonNumber, screen.episodeNumber];
+    }
+    screen.addonSourceStatus = @"Recherche des extensions…";
+    if (screen.settings.enabledPluginURLs.count && PluginTMDB(screen.media).length) [screen loadPluginSources];
+    else [screen renderSources];
     dispatch_group_t group = dispatch_group_create();
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
@@ -834,24 +869,27 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                 NSString *name = Text(stream[@"name"]);
                 NSString *detail = Text(stream[@"description"] ?: stream[@"title"]);
                 [rows addObject:@{@"name": name.length ? name : addon[@"name"],
-                    @"detail": detail, @"url": url.absoluteString, @"action": @"play",
+                    @"detail": detail.length ? detail : addon[@"name"], @"url": url.absoluteString, @"action": @"play",
                     @"hints":hints, @"subtitles":List(stream[@"subtitles"])}];
+            }
+            if (rows.count != screen.addonSourceRows.count) {
+                screen.addonSourceRows = rows;
+                [screen renderSources];
             }
             dispatch_group_leave(group);
         });
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        if (screen.settings.cloudPlugins.count) {
-            [rows addObject:@{@"name":@"Chercher avec les plugins", @"detail":@"Dépôts autorisés du profil Nuvio", @"action":@"pluginSources"}];
-        }
-        [screen updateRows:rows status:failures ? @"Aucun lien direct trouvé. Certaines extensions sont injoignables." :
-            @"Aucun lien direct HTTPS fourni pour ce film."];
+        screen.addonSourceRows = rows;
+        screen.addonSourceStatus = rows.count ? nil : (failures ? @"Certaines extensions sont injoignables." :
+            @"Les extensions n’ont pas renvoyé de lien vidéo direct.");
+        [screen renderSources];
     });
 }
 
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     return self.rows.count + (self.status.length && (!self.rows.count ||
-        [self.mode isEqualToString:@"home"] || [self.mode isEqualToString:@"pluginStreams"]) ? 1 : 0);
+        [self.mode isEqualToString:@"home"] || [self.mode isEqualToString:@"streams"]) ? 1 : 0);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)index {
@@ -925,6 +963,24 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         else [items removeObjectAtIndex:found];
         [defaults setObject:items forKey:@"NuvioSavedTitles"];
         [self notice:found == NSNotFound ? @"Titre enregistré sur cet iPad." : @"Titre retiré de cet iPad."];
+    } else if ([action isEqualToString:@"toggleWatched"]) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSMutableDictionary *saved = [[defaults dictionaryForKey:WatchedTitlesKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSString *key = WatchKey(row[@"item"]);
+        BOOL watched = ![saved[key] boolValue];
+        if (watched) saved[key] = @YES;
+        else [saved removeObjectForKey:key];
+        [defaults setObject:saved forKey:WatchedTitlesKey];
+        NSMutableArray *rows = [self.rows mutableCopy];
+        NSMutableDictionary *updated = [row mutableCopy];
+        updated[@"name"] = watched ? @"Déjà vu · Retirer le marquage" : @"Marquer comme déjà vu";
+        rows[index.row] = updated;
+        [self updateRows:rows status:self.status];
+    } else if ([action isEqualToString:@"trailer"]) {
+        NSURL *url = HTTPS(row[@"trailerURL"]);
+        if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
+            if (!success) [self notice:@"Impossible d’ouvrir la bande-annonce."];
+        }];
     } else if ([action isEqualToString:@"trakt"]) {
         [self configureTrakt];
     } else if ([action isEqualToString:@"cloudProviders"]) {

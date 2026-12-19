@@ -3,6 +3,7 @@
 static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
 static NSString *const SavedTitles = @"NuvioSavedTitles";
 static NSString *const RecentSearches = @"NuvioRecentSearches";
+static NSString *const CloudBrowseDidUpdate = @"NuvioCloudBrowseDidUpdate";
 
 static UILabel *Caption(CGFloat size, BOOL bold) {
     UILabel *label = [UILabel new];
@@ -148,6 +149,7 @@ static NSArray *Titles(id entries, NSString *type) {
 @property (copy) NSArray *loadedAddons;
 @property (copy) NSArray *profileLibrary;
 @property BOOL attemptedRememberedProfile;
+@property (copy) void (^finishStartupProfile)(void);
 @property BOOL loadingCloudProfile;
 @property NSInteger libraryType;
 @property BOOL alphabeticalLibrary;
@@ -190,11 +192,26 @@ static NSArray *Titles(id entries, NSString *type) {
         [self.stack addArrangedSubview:self.search];
         [self showRecentSearches];
     }
-    if (self.page == 0) [self loadCatalogs:@""];
+    if (self.page == 0) {
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudBrowseDidUpdate:)
+            name:CloudBrowseDidUpdate object:self.settings];
+        [self loadCatalogs:@""];
+    }
     if (self.page == 3) [self readTraktWatchlist:1 items:[NSMutableArray array]];
 }
 - (void)refreshCatalogs {
     [self loadCatalogs:@""];
+}
+- (void)cloudBrowseDidUpdate:(NSNotification *)notification {
+    if (![self.loadedAddons isEqualToArray:[self.settings playbackAddons]]) [self loadCatalogs:@""];
+    [self refreshProgress];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.finishStartupProfile && !self.attemptedRememberedProfile) {
+        self.attemptedRememberedProfile = YES;
+        [self chooseProfile:self.cloudButton];
+    }
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -232,7 +249,7 @@ static NSArray *Titles(id entries, NSString *type) {
             return;
         }
         [self displayCloudLibrary];
-        if (AccountConnected() && !self.attemptedRememberedProfile) [self restoreProfile];
+        if (AccountConnected() && !self.finishStartupProfile && !self.attemptedRememberedProfile) [self restoreProfile];
     }
 }
 - (void)restoreProfile {
@@ -285,9 +302,18 @@ static NSArray *Titles(id entries, NSString *type) {
                 [self presentViewController:pin animated:YES completion:nil];
             }]];
         }
-        [picker addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
+        NSString *cancel = self.finishStartupProfile ? @"Continuer sans profil" : @"Annuler";
+        [picker addAction:[UIAlertAction actionWithTitle:cancel style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+            [self completeStartupProfile];
+        }]];
         [self presentViewController:picker animated:YES completion:nil];
     });
+}
+- (void)completeStartupProfile {
+    if (!self.finishStartupProfile) return;
+    void (^completion)(void) = self.finishStartupProfile;
+    self.finishStartupProfile = nil;
+    completion();
 }
 - (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
     self.loadingCloudProfile = YES;
@@ -305,6 +331,7 @@ static NSArray *Titles(id entries, NSString *type) {
     [self clearResults];
     [self message:@"Chargement du profil…"];
     [self readCloudAddons:profile generation:generation];
+    [self completeStartupProfile];
 }
 - (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items generation:(NSUInteger)generation {
     ProfileRequest(@"sync_pull_library", @{@"p_profile_id":profile[@"profile_index"], @"p_offset":@(offset), @"p_limit":@100}, ^(id result) {
@@ -525,6 +552,7 @@ static NSArray *Titles(id entries, NSString *type) {
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
         if (generation != self.generation || !AccountConnected()) return;
         self.settings.cloudProgress = progress;
+        [NSNotificationCenter.defaultCenter postNotificationName:CloudBrowseDidUpdate object:self.settings];
         if (progress.count) [self shelf:@"Continuer à regarder · Cloud" items:progress];
     });
 }
@@ -561,6 +589,7 @@ static NSArray *Titles(id entries, NSString *type) {
             for (NSURL *url in urls) if (loaded[url]) [addons addObject:loaded[url]];
             self.settings.cloudAddons = addons;
             [self.settings reloadHome];
+            [NSNotificationCenter.defaultCenter postNotificationName:CloudBrowseDidUpdate object:self.settings];
             if (addons.count) [self message:[NSString stringWithFormat:@"%lu extension(s) Cloud disponible(s).", (unsigned long)addons.count]];
             if (urls.count != addons.count) [self message:@"Certaines extensions Cloud sont injoignables."];
             [self readCloudPlugins:profile generation:generation];
@@ -605,13 +634,12 @@ static NSArray *Titles(id entries, NSString *type) {
         if (!progress[item[@"resumeID"]]) [items addObject:item];
     }
     if (!items.count) return;
-    NSUInteger position = [self.stack.arrangedSubviews.firstObject isKindOfClass:Artwork.class] ? 2 : 0;
     [self shelf:@"Continuer à regarder" items:items];
     NSArray *views = self.stack.arrangedSubviews;
     self.resumeHeading = views[views.count - 2];
     self.resumeShelf = views.lastObject;
-    [self.stack insertArrangedSubview:self.resumeHeading atIndex:position];
-    [self.stack insertArrangedSubview:self.resumeShelf atIndex:position + 1];
+    [self.stack insertArrangedSubview:self.resumeHeading atIndex:0];
+    [self.stack insertArrangedSubview:self.resumeShelf atIndex:1];
 }
 - (void)clearResults {
     for (UIView *view in self.stack.arrangedSubviews.copy) {
@@ -680,6 +708,7 @@ static NSArray *Titles(id entries, NSString *type) {
     self.loadedAddons = [self.settings playbackAddons];
     [self clearResults];
     [self message:@"Chargement…"];
+    if (self.page == 0) [self refreshProgress];
     NSString *query = [term stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
     NSMutableDictionary *sections = [NSMutableDictionary dictionary];
     dispatch_group_t group = dispatch_group_create();
@@ -701,7 +730,17 @@ static NSArray *Titles(id entries, NSString *type) {
         if (!term.length && [sections[@"movie"] count]) [self hero:[sections[@"movie"] firstObject]];
         for (NSString *type in @[@"movie", @"series"]) {
             NSArray *items = sections[type];
-            if (items.count) [self shelf:[type isEqual:@"movie"] ? @"Films" : @"Séries" items:items];
+            NSString *heading = [type isEqual:@"movie"] ? @"Films du moment" : @"Séries du moment";
+            if (term.length) heading = [type isEqual:@"movie"] ? @"Films" : @"Séries";
+            if (items.count) [self shelf:heading items:items];
+        }
+        if (self.page == 0) {
+            NSMutableArray *featured = [NSMutableArray array];
+            for (NSString *type in @[@"movie", @"series"]) {
+                NSArray *items = sections[type];
+                if (items.count) [featured addObjectsFromArray:[items subarrayWithRange:NSMakeRange(0, MIN(4, items.count))]];
+            }
+            if (featured.count) [self shelf:@"En vedette" items:featured];
         }
         if (failed) [self message:@"Impossible de charger un catalogue. Vérifie la connexion."];
         BOOL empty = !failed && ![sections[@"movie"] count] && ![sections[@"series"] count];
@@ -875,12 +914,11 @@ static NSArray *Titles(id entries, NSString *type) {
     screen.media = media;
     screen.status = @"Chargement…";
     [self.navigationController pushViewController:screen animated:YES];
-    if (item[@"resumeID"]) {
-        [screen updateRows:@[@{@"name":@"Reprendre la lecture", @"action":@"streams",
+    NSArray *resumeRows = item[@"resumeID"] ?
+        @[@{@"name":@"Reprendre la lecture", @"action":@"streams",
             @"id":item[@"resumeID"], @"type":item[@"type"], @"resumeSeconds":item[@"resumeSeconds"] ?: @0,
-            @"season":item[@"season"] ?: NSNull.null, @"episode":item[@"episode"] ?: NSNull.null}] status:nil];
-        return;
-    }
+            @"season":item[@"season"] ?: NSNull.null, @"episode":item[@"episode"] ?: NSNull.null}] : @[];
+    if (resumeRows.count) [screen updateRows:resumeRows status:nil];
     NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
     if (![item[@"id"] hasPrefix:@"tt"]) {
         for (NSDictionary *addon in screen.addons) {
@@ -896,15 +934,27 @@ static NSArray *Titles(id entries, NSString *type) {
         if (!Text(media[@"tmdbId"]).length && [tmdb isKindOfClass:NSNumber.class]) media[@"tmdbId"] = [tmdb stringValue];
         else if (!Text(media[@"tmdbId"]).length && Text(tmdb).length) media[@"tmdbId"] = tmdb;
         screen.media = media;
-        NSMutableArray *rows = [NSMutableArray array];
+        NSMutableArray *rows = [resumeRows mutableCopy];
+        NSUInteger playPosition = rows.count;
+        NSString *rating = Text(meta[@"imdbRating"]);
+        NSString *year = Text(meta[@"releaseInfo"]);
+        NSMutableArray *facts = [NSMutableArray array];
+        if (year.length) [facts addObject:year];
+        if (rating.length) [facts addObject:[NSString stringWithFormat:@"IMDb %@ / 10", rating]];
+        if (facts.count) [rows addObject:@{@"name":[facts componentsJoinedByString:@"  ·  "]}];
         NSString *summary = Text(meta[@"description"]);
         if (summary.length) [rows addObject:@{@"name":summary}];
         [rows addObject:@{@"name":@"Enregistrer ou retirer de la bibliothèque", @"action":@"bookmark", @"item":item}];
+        BOOL watched = [[[NSUserDefaults.standardUserDefaults dictionaryForKey:WatchedTitlesKey]
+            objectForKey:WatchKey(item)] boolValue];
+        [rows addObject:@{@"name":watched ? @"Déjà vu · Retirer le marquage" : @"Marquer comme déjà vu",
+            @"action":@"toggleWatched", @"item":item}];
         if (screen.cloudSelection.length) {
             [rows addObject:@{@"name":@"Enregistrer dans Nuvio Cloud", @"action":@"cloudBookmark", @"item":item}];
         }
         if ([item[@"type"] isEqual:@"movie"]) {
-            [rows addObject:@{@"name":@"Voir les sources", @"action":@"streams", @"id":item[@"id"], @"type":@"movie"}];
+            [rows insertObject:@{@"name":@"Regarder", @"action":@"streams", @"id":item[@"id"], @"type":@"movie"}
+                atIndex:playPosition];
         } else {
             NSMutableDictionary<NSNumber *, NSMutableArray *> *seasons = [NSMutableDictionary dictionary];
             for (id video in List(meta[@"videos"])) {
@@ -921,7 +971,33 @@ static NSArray *Titles(id entries, NSString *type) {
                 [rows addObject:@{@"name":name, @"action":@"season", @"episodes":episodes,
                     @"detail":[NSString stringWithFormat:@"%lu épisode(s)", (unsigned long)episodes.count]}];
             }
+            NSNumber *firstSeason = [[seasons.allKeys sortedArrayUsingSelector:@selector(compare:)]
+                filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self > 0"]].firstObject;
+            NSMutableDictionary *firstEpisode = [seasons[firstSeason ?: @0].firstObject mutableCopy];
+            if (firstEpisode) {
+                firstEpisode[@"detail"] = firstEpisode[@"name"];
+                firstEpisode[@"name"] = @"Regarder";
+                [rows insertObject:firstEpisode atIndex:playPosition];
+            }
             if (!seasons.count) [rows addObject:@{@"name":@"Aucun épisode disponible."}];
+        }
+        NSMutableArray *cast = [NSMutableArray array];
+        for (id person in List(meta[@"cast"])) {
+            if (Text(person).length) [cast addObject:person];
+            if (cast.count == 12) break;
+        }
+        if (cast.count) [rows addObject:@{@"name":@"Distribution", @"detail":[cast componentsJoinedByString:@", "]}];
+        NSMutableOrderedSet *trailers = [NSMutableOrderedSet orderedSet];
+        for (id trailer in List(meta[@"trailers"])) {
+            if (![trailer isKindOfClass:NSDictionary.class] || ![Text(trailer[@"type"]) isEqual:@"Trailer"]) continue;
+            NSString *identifier = Text(trailer[@"source"]);
+            if ([identifier rangeOfString:@"^[A-Za-z0-9_-]{11}$" options:NSRegularExpressionSearch].location != NSNotFound) {
+                [trailers addObject:identifier];
+            }
+        }
+        for (NSString *identifier in trailers) {
+            [rows addObject:@{@"name":@"Bande-annonce sur YouTube", @"action":@"trailer",
+                @"trailerURL":[@"https://www.youtube.com/watch?v=" stringByAppendingString:identifier]}];
         }
         [screen updateRows:rows status:nil];
     });
@@ -929,10 +1005,13 @@ static NSArray *Titles(id entries, NSString *type) {
 @end
 
 @interface BrowseTabs : UITabBarController
+- (void)showPage:(NSUInteger)page;
 @end
 @implementation BrowseTabs
 - (void)switchPage:(UISegmentedControl *)sender {
-    NSInteger page = sender.selectedSegmentIndex;
+    [self showPage:sender.selectedSegmentIndex];
+}
+- (void)showPage:(NSUInteger)page {
     self.selectedIndex = page;
     for (UINavigationController *nav in self.viewControllers) {
         UISegmentedControl *tabs = (UISegmentedControl *)nav.viewControllers.firstObject.navigationItem.titleView;
@@ -969,5 +1048,12 @@ static UIViewController *MakeNavigation(Screen *settings) {
     root.tabBar.barStyle = UIBarStyleBlack;
     root.tabBar.tintColor = UIColor.whiteColor;
     root.view.tintColor = UIColor.whiteColor;
+    if (AccountConnected()) {
+        UINavigationController *library = pages[2];
+        Browse *browse = (Browse *)library.viewControllers.firstObject;
+        __weak BrowseTabs *weakRoot = root;
+        browse.finishStartupProfile = ^{ [weakRoot showPage:0]; };
+        [root showPage:2];
+    }
     return root;
 }
