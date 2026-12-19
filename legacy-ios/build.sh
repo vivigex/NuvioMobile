@@ -12,6 +12,9 @@ app="$staging/Payload/NuvioLegacy.app"
 mkdir -p "$app"
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 
+xcrun --sdk macosx clang -fobjc-arc -framework Foundation "$source_dir/SubtitleCuesTest.m" -o "$staging/subtitle-cues-test"
+"$staging/subtitle-cues-test"
+
 xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" \
     -fobjc-arc -O2 -Werror=unguarded-availability -Werror=unguarded-availability-new \
     -Wl,-no_fixup_chains -framework UIKit -framework Foundation -framework AVKit \

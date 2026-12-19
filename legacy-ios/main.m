@@ -20,6 +20,20 @@ static NSURL *HTTPS(NSString *value) {
     return parts.URL;
 }
 
+static NSURL *AddonManifestURL(NSString *raw) {
+    NSString *value = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([value.lowercaseString hasPrefix:@"stremio://"]) {
+        value = [@"https://" stringByAppendingString:[value substringFromIndex:10]];
+    }
+    NSURL *url = HTTPS(value);
+    if (!url || [url.lastPathComponent isEqual:@"manifest.json"]) return url;
+    NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    if (parts.path.pathExtension.length) return url;
+    parts.percentEncodedPath = [(parts.percentEncodedPath.length ? parts.percentEncodedPath : @"/")
+        stringByAppendingPathComponent:@"manifest.json"];
+    return parts.URL;
+}
+
 static NSURL *Resource(NSURL *manifest, NSString *kind, NSString *type, NSString *identifier) {
     NSURLComponents *parts = [NSURLComponents componentsWithURL:manifest resolvingAgainstBaseURL:NO];
     NSMutableCharacterSet *allowed = [NSCharacterSet.URLPathAllowedCharacterSet mutableCopy];
@@ -84,6 +98,7 @@ static NSString *const ProgressKey = @"NuvioLocalProgress";
 #import "Account.inc"
 #import "Downloads.inc"
 #import "Trakt.inc"
+#import "Subtitles.inc"
 
 static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSString *name = Text(manifest[@"name"]);
@@ -136,15 +151,20 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (strong) DeviceLink *deviceLink;
 @property (strong) OfflineDownload *offlineDownload;
 @property (strong) TraktLogin *traktLogin;
+@property (strong) TraktDeviceLink *traktDeviceLink;
 @property (copy) NSDictionary *media;
 @property (copy) NSString *videoID;
 @property double resumeSeconds;
+@property (copy) NSDictionary *subtitleSource;
+@property (copy) NSString *resourceType;
+@property BOOL subtitleLoading;
 @property (copy) NSNumber *seasonNumber;
 @property (copy) NSNumber *episodeNumber;
 @property (copy) NSString *mode;
 @property (copy) NSArray<NSDictionary *> *rows;
 @property (copy) NSArray<NSDictionary *> *addons;
 @property (copy) NSArray<NSDictionary *> *cloudAddons;
+@property (copy) NSArray<NSDictionary *> *cloudPlugins;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
 @property (copy) NSNumber *cloudProfile;
 @property (copy) NSString *cloudSelection;
@@ -155,7 +175,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @implementation Screen
 
 - (void)configureTrakt {
-    if (self.traktLogin && !self.traktLogin.browserCallback) return;
+    if (self.traktDeviceLink || (self.traktLogin && !self.traktLogin.browserCallback)) return;
     if (ReadTraktSession()) {
         UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Compte Trakt"
             message:@"Ta liste de suivi est disponible dans Bibliothèque." preferredStyle:UIAlertControllerStyleAlert];
@@ -181,24 +201,44 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     }];
     __weak UIAlertController *weakPrompt = prompt;
     [prompt addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
-    [prompt addAction:[UIAlertAction actionWithTitle:@"Continuer" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    void (^connect)(BOOL) = ^(BOOL device) {
         NSString *client = [weakPrompt.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         id<UIViewControllerTransitionCoordinator> transition = weakPrompt.transitionCoordinator;
-        void (^connect)(void) = ^{ [self startTrakt:client]; };
+        void (^launch)(void) = ^{ [self startTrakt:client byDevice:device]; };
         if (![transition animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-            connect();
-        }]) dispatch_async(dispatch_get_main_queue(), connect);
+            launch();
+        }]) dispatch_async(dispatch_get_main_queue(), launch);
+    };
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Code sur un autre appareil" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        connect(YES);
+    }]];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Connexion dans Safari" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        connect(NO);
     }]];
     [self presentViewController:prompt animated:YES completion:nil];
 }
 
-- (void)startTrakt:(NSString *)client {
+- (void)startTrakt:(NSString *)client byDevice:(BOOL)device {
     NSCharacterSet *valid = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"];
     if (!client.length || client.length > 128 || [client rangeOfCharacterFromSet:valid.invertedSet].location != NSNotFound) {
         [self notice:@"Entre un Client ID Trakt valide."];
         return;
     }
     [NSUserDefaults.standardUserDefaults setObject:client forKey:TraktClientStorageKey];
+    if (device) {
+        self.traktLogin = nil;
+        self.traktDeviceLink = [TraktDeviceLink new];
+        self.traktDeviceLink.client = client;
+        self.traktDeviceLink.screen = self;
+        __weak Screen *weakSelf = self;
+        self.traktDeviceLink.finished = ^(NSString *message) {
+            weakSelf.traktDeviceLink = nil;
+            [weakSelf reloadHome];
+            if (message.length && weakSelf.view.window) [weakSelf notice:message];
+        };
+        [self.traktDeviceLink start];
+        return;
+    }
     self.traktLogin = [TraktLogin new];
     self.traktLogin.window = self.view.window;
     __weak Screen *weakSelf = self;
@@ -261,17 +301,91 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 
 - (void)choosePlayback:(NSDictionary *)row {
     NSURL *url = HTTPS(row[@"url"]);
-    if (!CanDownload(url)) { [self play:url]; return; }
+    BOOL hasSubtitles = List(row[@"subtitles"]).count > 0;
+    for (NSDictionary *addon in self.addons) {
+        if (self.videoID.length && SupportsSubtitles(addon[@"manifest"], self.resourceType ?: @"movie", self.videoID)) {
+            hasSubtitles = YES;
+            break;
+        }
+    }
+    if (!CanDownload(url) && !hasSubtitles) { [self play:url]; return; }
     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Source vidéo"
         message:nil preferredStyle:UIAlertControllerStyleAlert];
     [menu addAction:[UIAlertAction actionWithTitle:@"Regarder" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [self play:url];
     }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Télécharger" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self downloadSource:url title:self.media[@"name"] ?: row[@"name"]]; });
-    }]];
+    if (hasSubtitles) {
+        [menu addAction:[UIAlertAction actionWithTitle:@"Choisir les sous-titres" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self openSubtitleChoices:row];
+        }]];
+    }
+    if (CanDownload(url)) {
+        [menu addAction:[UIAlertAction actionWithTitle:@"Télécharger" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self downloadSource:url title:self.media[@"name"] ?: row[@"name"]]; });
+        }]];
+    }
     [menu addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:menu animated:YES completion:nil];
+}
+
+- (void)openSubtitleChoices:(NSDictionary *)source {
+    Screen *screen = [self openScreen:@"Sous-titres" mode:@"subtitles"];
+    screen.subtitleSource = source;
+    screen.media = self.media;
+    screen.videoID = self.videoID;
+    screen.resourceType = self.resourceType;
+    screen.seasonNumber = self.seasonNumber;
+    screen.episodeNumber = self.episodeNumber;
+    screen.resumeSeconds = self.resumeSeconds;
+    NSMutableArray *tracks = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    CollectSubtitleRows(tracks, seen, source[@"subtitles"], @"Fournis par la source vidéo");
+    dispatch_group_t group = dispatch_group_create();
+    NSString *type = self.resourceType ?: @"movie";
+    for (NSDictionary *addon in self.addons) {
+        if (!self.videoID.length || !SupportsSubtitles(addon[@"manifest"], type, self.videoID)) continue;
+        dispatch_group_enter(group);
+        NSURL *manifest = HTTPS(addon[@"url"]);
+        NSURL *resource = SubtitleResource(manifest, type, self.videoID, source);
+        GetJSON(resource, ^(NSDictionary *response) {
+            if (!List(response[@"subtitles"]).count && ![resource isEqual:Resource(manifest, @"subtitles", type, self.videoID)]) {
+                GetJSON(Resource(manifest, @"subtitles", type, self.videoID), ^(NSDictionary *fallback) {
+                    CollectSubtitleRows(tracks, seen, fallback[@"subtitles"], addon[@"name"]);
+                    dispatch_group_leave(group);
+                });
+            } else {
+                CollectSubtitleRows(tracks, seen, response[@"subtitles"], addon[@"name"]);
+                dispatch_group_leave(group);
+            }
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        NSIndexSet *french = [tracks indexesOfObjectsPassingTest:^BOOL(NSDictionary *track, NSUInteger index, BOOL *stop) {
+            NSString *lang = [Text(track[@"language"]).lowercaseString componentsSeparatedByCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@"-_"]].firstObject;
+            return [@[@"fr", @"fra", @"fre", @"french"] containsObject:lang ?: @""];
+        }];
+        NSMutableArray *ordered = [NSMutableArray arrayWithObject:@{@"name":@"Regarder sans sous-titres", @"action":@"playWithoutSubtitle"}];
+        [ordered addObjectsFromArray:[tracks objectsAtIndexes:french]];
+        NSMutableArray *others = [tracks mutableCopy];
+        [others removeObjectsAtIndexes:french];
+        [ordered addObjectsFromArray:others];
+        if (ordered.count == 1) [ordered addObject:@{@"name":@"Aucun sous-titre proposé pour cette source."}];
+        [screen updateRows:ordered status:nil];
+    });
+}
+
+- (void)playWithSubtitle:(NSURL *)subtitle {
+    if (!subtitle || self.subtitleLoading) return;
+    self.subtitleLoading = YES;
+    self.tableView.userInteractionEnabled = NO;
+    DownloadSubtitle(subtitle, ^(NSArray *cues) {
+        self.subtitleLoading = NO;
+        self.tableView.userInteractionEnabled = YES;
+        if (self.navigationController.topViewController != self || !self.view.window) return;
+        if (cues.count) [self play:HTTPS(self.subtitleSource[@"url"]) cues:cues];
+        else [self notice:@"Ce sous-titre est indisponible ou illisible. Essaie une autre piste SRT ou WebVTT."];
+    });
 }
 
 - (void)saveToCloud:(NSDictionary *)item {
@@ -348,6 +462,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [rows addObject:@{@"name":@"Téléchargements", @"detail":@"Vidéos disponibles hors connexion", @"action":@"downloads"}];
     [rows addObject:@{@"name":@"Trakt", @"detail":ReadTraktSession() ? @"Compte connecté" : @"Associer un compte",
         @"action":@"trakt"}];
+    [rows addObject:@{@"name":@"Extensions et plugins Cloud",
+        @"detail": self.cloudProfile ? @"Voir les éléments du profil sélectionné" : @"Choisir un profil dans Bibliothèque",
+        @"action":@"cloudProviders"}];
     [rows insertObject:@{@"name":@"Compte Nuvio", @"detail": AccountConnected() ? @"Appareil associé" : @"Associer cet iPad",
                          @"action":@"account"} atIndex:0];
     for (NSDictionary *addon in self.addons) {
@@ -380,7 +497,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)askURL:(NSString *)title placeholder:(NSString *)placeholder submit:(void (^)(NSURL *))submit {
+- (void)askURL:(NSString *)title placeholder:(NSString *)placeholder addon:(BOOL)addon submit:(void (^)(NSURL *))submit {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
         message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
@@ -396,7 +513,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         handler:^(UIAlertAction *action) {
             NSString *input = [weakAlert.textFields.firstObject.text
                 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            NSURL *url = HTTPS(input ?: @"");
+            NSURL *url = addon ? AddonManifestURL(input ?: @"") : HTTPS(input ?: @"");
             // Wait for the text prompt to dismiss before presenting another controller.
             id<UIViewControllerTransitionCoordinator> transition = weakAlert.transitionCoordinator;
             void (^finish)(void) = ^{
@@ -431,8 +548,30 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     return addons;
 }
 
+- (void)showCloudProviders {
+    if (!self.cloudProfile) {
+        [self notice:@"Ouvre Bibliothèque et choisis ton profil Nuvio Cloud pour charger tes extensions."];
+        return;
+    }
+    Screen *screen = [self openScreen:@"Extensions et plugins Cloud" mode:@"cloudProviders"];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *addon in self.cloudAddons) {
+        NSArray *resources = List(addon[@"manifest"][@"resources"]);
+        BOOL subtitles = NO;
+        for (id resource in resources) {
+            NSString *name = [resource isKindOfClass:NSDictionary.class] ? Text(resource[@"name"]) : Text(resource);
+            if ([@[@"subtitle", @"subtitles"] containsObject:name.lowercaseString]) subtitles = YES;
+        }
+        [rows addObject:@{@"name":addon[@"name"], @"detail":subtitles ? @"Extension · sous-titres" : @"Extension Cloud"}];
+    }
+    for (NSDictionary *plugin in self.cloudPlugins) {
+        [rows addObject:@{@"name":plugin[@"name"], @"detail":@"Dépôt de plugins · exécution indisponible sur cette version"}];
+    }
+    [screen updateRows:rows status:@"Aucun élément Cloud chargé pour ce profil."];
+}
+
 - (void)addAddon {
-    [self askURL:@"Ajouter une extension Stremio" placeholder:@"https://…/manifest.json" submit:^(NSURL *url) {
+    [self askURL:@"Ajouter une extension Stremio" placeholder:@"https://… ou stremio://…" addon:YES submit:^(NSURL *url) {
         if (![url.lastPathComponent isEqualToString:@"manifest.json"]) {
             [self notice:@"L’adresse de l’extension doit se terminer par /manifest.json."];
             return;
@@ -457,6 +596,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 }
 
 - (void)play:(NSURL *)url {
+    [self play:url cues:nil];
+}
+- (void)play:(NSURL *)url cues:(NSArray *)cues {
     if (!url) return;
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:NULL];
     AVPlayerViewController *controller = [AVPlayerViewController new];
@@ -511,7 +653,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
             queue:dispatch_get_main_queue() usingBlock:^(CMTime time) { [weakPlayer savePositionForClosing:NO]; }];
     }
     controller.modalPresentationStyle = UIModalPresentationFullScreen;
-    [self presentViewController:controller animated:YES completion:^{ [controller.player play]; }];
+    [self presentViewController:controller animated:YES completion:^{
+        if (cues.count) ShowSubtitleOverlay(controller, cues);
+        [controller.player play];
+    }];
 }
 
 - (Screen *)openScreen:(NSString *)title mode:(NSString *)mode {
@@ -544,6 +689,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     Screen *screen = [self openScreen:row[@"name"] mode:@"streams"];
     screen.media = self.media;
     screen.videoID = row[@"id"];
+    screen.resourceType = row[@"type"] ?: @"movie";
     screen.resumeSeconds = [row[@"resumeSeconds"] doubleValue];
     screen.seasonNumber = [row[@"season"] isKindOfClass:NSNumber.class] ? row[@"season"] : nil;
     screen.episodeNumber = [row[@"episode"] isKindOfClass:NSNumber.class] ? row[@"episode"] : nil;
@@ -566,7 +712,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                 NSString *name = Text(stream[@"name"]);
                 NSString *detail = Text(stream[@"description"] ?: stream[@"title"]);
                 [rows addObject:@{@"name": name.length ? name : addon[@"name"],
-                    @"detail": detail, @"url": url.absoluteString, @"action": @"play"}];
+                    @"detail": detail, @"url": url.absoluteString, @"action": @"play",
+                    @"hints":hints, @"subtitles":List(stream[@"subtitles"])}];
             }
             dispatch_group_leave(group);
         });
@@ -611,6 +758,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
                 if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) == errSecSuccess) {
                     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
                     self.cloudAddons = nil;
+                    self.cloudPlugins = nil;
                     self.cloudProgress = nil;
                     self.cloudProfile = nil;
                     self.cloudSelection = nil;
@@ -643,11 +791,13 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self notice:found == NSNotFound ? @"Titre enregistré sur cet iPad." : @"Titre retiré de cet iPad."];
     } else if ([action isEqualToString:@"trakt"]) {
         [self configureTrakt];
+    } else if ([action isEqualToString:@"cloudProviders"]) {
+        [self showCloudProviders];
     } else if ([action isEqualToString:@"downloads"]) {
         Screen *downloads = [self openScreen:@"Téléchargements" mode:@"downloads"];
         [downloads reloadDownloads];
     } else if ([action isEqualToString:@"video"]) {
-        [self askURL:row[@"name"] placeholder:@"https://…" submit:^(NSURL *url) {
+        [self askURL:row[@"name"] placeholder:@"https://…" addon:NO submit:^(NSURL *url) {
             [self choosePlayback:@{@"name":url.lastPathComponent ?: @"Vidéo", @"url":url.absoluteString}];
         }];
     } else if ([action isEqualToString:@"catalog"]) {
@@ -660,6 +810,10 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         [self openStreams:row];
     } else if ([action isEqualToString:@"play"]) {
         [self choosePlayback:row];
+    } else if ([action isEqualToString:@"playSubtitle"]) {
+        [self playWithSubtitle:HTTPS(row[@"url"])];
+    } else if ([action isEqualToString:@"playWithoutSubtitle"]) {
+        [self play:HTTPS(self.subtitleSource[@"url"])];
     } else if ([action isEqualToString:@"offline"]) {
         self.media = row[@"media"];
         self.videoID = row[@"videoID"];

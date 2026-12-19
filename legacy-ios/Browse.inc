@@ -286,6 +286,7 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
     self.settings.cloudProgress = nil;
     self.settings.cloudAddons = nil;
+    self.settings.cloudPlugins = nil;
     self.profileLibrary = nil;
     self.settings.cloudProfile = profile[@"profile_index"];
     self.settings.cloudSelection = NSUUID.UUID.UUIDString;
@@ -294,7 +295,7 @@ static NSArray *Titles(id entries, NSString *type) {
     else [defaults removeObjectForKey:@"NuvioRememberedProfile"];
     [self clearResults];
     [self message:@"Chargement du profil…"];
-    [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
+    [self readCloudAddons:profile generation:generation];
 }
 - (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items generation:(NSUInteger)generation {
     ProfileRequest(@"sync_pull_library", @{@"p_profile_id":profile[@"profile_index"], @"p_offset":@(offset), @"p_limit":@100}, ^(id result) {
@@ -494,7 +495,6 @@ static NSArray *Titles(id entries, NSString *type) {
             [progress addObject:resume];
         }
         [self enrichProgress:progress generation:generation];
-        [self readCloudAddons:profile generation:generation];
     });
 }
 - (void)enrichProgress:(NSArray<NSMutableDictionary *> *)progress generation:(NSUInteger)generation {
@@ -523,12 +523,13 @@ static NSArray *Titles(id entries, NSString *type) {
         (long)profileID.integerValue];
     SignedAccountRequest(path, nil, ^(id result) {
         if (generation != self.generation || !AccountConnected()) return;
+        [self readCloudPlugins:profile generation:generation];
         if (![result isKindOfClass:NSArray.class]) { [self message:@"Extensions Cloud indisponibles."]; return; }
         NSMutableOrderedSet<NSURL *> *urls = [NSMutableOrderedSet orderedSet];
         for (id entry in result) {
             if (![entry isKindOfClass:NSDictionary.class] || [entry[@"enabled"] isEqual:@NO]) continue;
-            NSURL *url = HTTPS(Text(entry[@"url"]));
-            if ([url.lastPathComponent isEqual:@"manifest.json"]) [urls addObject:url];
+            NSURL *url = AddonManifestURL(Text(entry[@"url"]));
+            if (url) [urls addObject:url];
         }
         NSMutableDictionary *loaded = [NSMutableDictionary dictionary];
         dispatch_group_t group = dispatch_group_create();
@@ -545,9 +546,30 @@ static NSArray *Titles(id entries, NSString *type) {
             NSMutableArray *addons = [NSMutableArray array];
             for (NSURL *url in urls) if (loaded[url]) [addons addObject:loaded[url]];
             self.settings.cloudAddons = addons;
+            [self.settings reloadHome];
             if (addons.count) [self message:[NSString stringWithFormat:@"%lu extension(s) Cloud disponible(s).", (unsigned long)addons.count]];
             if (urls.count != addons.count) [self message:@"Certaines extensions Cloud sont injoignables."];
         });
+    });
+}
+- (void)readCloudPlugins:(NSDictionary *)profile generation:(NSUInteger)generation {
+    NSNumber *profileID = [profile[@"uses_primary_plugins"] isEqual:@YES] ? @1 : profile[@"profile_index"];
+    NSString *path = [NSString stringWithFormat:@"/rest/v1/plugins?profile_id=eq.%ld&order=sort_order.asc&select=url,name,enabled",
+        (long)profileID.integerValue];
+    SignedAccountRequest(path, nil, ^(id result) {
+        if (generation != self.generation || !AccountConnected()) return;
+        NSMutableArray *plugins = [NSMutableArray array];
+        for (id row in List(result)) {
+            if (![row isKindOfClass:NSDictionary.class] || [row[@"enabled"] isEqual:@NO]) continue;
+            NSURL *url = AddonManifestURL(Text(row[@"url"]));
+            if (!url) continue;
+            NSString *name = Text(row[@"name"]);
+            if (!name.length) name = url.host;
+            if (name.length) [plugins addObject:@{@"name":name}];
+        }
+        self.settings.cloudPlugins = plugins;
+        [self.settings reloadHome];
+        [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation];
     });
 }
 - (void)refreshProgress {

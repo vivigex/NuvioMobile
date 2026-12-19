@@ -110,6 +110,78 @@ static void TraktFetch(NSString *path, TraktResponse done) {
 - (void)start:(NSString *)client completion:(void (^)(NSString *))done;
 @end
 
+@interface TraktDeviceLink : NSObject
+@property (copy) NSString *client;
+@property (copy) NSString *deviceCode;
+@property (strong) NSDate *deadline;
+@property (strong) UIAlertController *prompt;
+@property (weak) UIViewController *screen;
+@property (copy) void (^finished)(NSString *);
+@property NSInteger interval;
+@property BOOL stopped;
+- (void)start;
+@end
+
+@implementation TraktDeviceLink
+- (void)finish:(NSString *)message {
+    if (self.stopped) return;
+    self.stopped = YES;
+    void (^done)(NSString *) = self.finished;
+    if (self.prompt.presentingViewController && !self.prompt.isBeingDismissed) {
+        [self.prompt dismissViewControllerAnimated:YES completion:^{ done(message); }];
+    } else done(message);
+}
+- (void)poll {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, self.interval * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self.stopped) return;
+        if (self.deadline.timeIntervalSinceNow <= 0) { [self finish:@"Le code Trakt a expiré."]; return; }
+        TraktRequest(@"https://auth.trakt.tv", @"/oauth/device/token", self.client, nil,
+            @{@"client_id":self.client, @"code":self.deviceCode}, ^(NSInteger status, id value, NSHTTPURLResponse *http) {
+                if (self.stopped) return;
+                if (status == 200) {
+                    BOOL saved = StoreTraktSession(value, self.client, NO);
+                    [self finish:saved ? @"Compte Trakt connecté." : @"Impossible d’enregistrer la connexion Trakt."];
+                } else if (status == 400 || status == 429 || status == 0 || (status >= 500 && status < 600)) {
+                    if (status != 400) self.interval = MIN(self.interval + 5, 60);
+                    [self poll];
+                } else {
+                    [self finish:status == 410 ? @"Le code Trakt a expiré." : @"L’autorisation Trakt a été refusée ou interrompue."];
+                }
+            });
+    });
+}
+- (void)start {
+    TraktRequest(@"https://auth.trakt.tv", @"/oauth/device/code", self.client, nil, @{@"client_id":self.client},
+        ^(NSInteger status, id value, NSHTTPURLResponse *http) {
+            if (self.stopped) return;
+            NSDictionary *code = [value isKindOfClass:NSDictionary.class] ? value : @{};
+            NSString *userCode = Text(code[@"user_code"]);
+            self.deviceCode = Text(code[@"device_code"]);
+            NSURL *verification = HTTPS(Text(code[@"verification_url"]));
+            NSArray *hosts = @[@"auth.trakt.tv", @"trakt.tv", @"app.trakt.tv"];
+            NSNumber *expires = [code[@"expires_in"] isKindOfClass:NSNumber.class] ? code[@"expires_in"] : nil;
+            NSNumber *interval = [code[@"interval"] isKindOfClass:NSNumber.class] ? code[@"interval"] : nil;
+            if (status != 200 || !userCode.length || !self.deviceCode.length ||
+                !verification || ![hosts containsObject:verification.host.lowercaseString] ||
+                expires.integerValue <= 0 || interval.integerValue <= 0 || !self.screen.view.window) {
+                [self finish:@"Trakt n’a pas pu créer de code pour cet iPad."];
+                return;
+            }
+            self.interval = MIN(interval.integerValue, 120);
+            self.deadline = [NSDate dateWithTimeIntervalSinceNow:MIN(expires.integerValue, 3600)];
+            NSString *message = [NSString stringWithFormat:@"Sur ton téléphone ou ton ordinateur, ouvre %@, connecte-toi puis entre ce code :\n\n%@",
+                verification.absoluteString, userCode];
+            self.prompt = [UIAlertController alertControllerWithTitle:@"Associer Trakt sur un autre appareil"
+                message:message preferredStyle:UIAlertControllerStyleAlert];
+            __weak TraktDeviceLink *weakSelf = self;
+            [self.prompt addAction:[UIAlertAction actionWithTitle:@"Annuler" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+                [weakSelf finish:nil];
+            }]];
+            [self.screen presentViewController:self.prompt animated:YES completion:^{ [self poll]; }];
+        });
+}
+@end
+
 static __weak TraktLogin *PendingTraktBrowserLogin;
 
 static BOOL HandleTraktBrowserURL(NSURL *url) {
