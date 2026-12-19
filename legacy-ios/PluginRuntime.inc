@@ -54,6 +54,7 @@ static NSDictionary *PluginReadURL(NSURL *url, NSURL *origin, NSTimeInterval tim
 @property (strong) NSURL *origin;
 @property NSTimeInterval deadline;
 @property NSUInteger networkRequests;
+@property BOOL blockedOrigin;
 @end
 @implementation PluginInvocation
 @end
@@ -71,6 +72,10 @@ static JSValue PluginFetch(JSContext *ctx, JSValueConst selfValue, int argc, JSV
     NSString *address = [NSString stringWithUTF8String:input];
     JS_FreeCString(ctx, input);
     NSURL *url = [NSURL URLWithString:address ?: @"" relativeToURL:call.origin].absoluteURL;
+    if (!PluginSameOrigin(url, call.origin)) {
+        call.blockedOrigin = YES;
+        return JS_ThrowTypeError(ctx, "Plugin request outside repository origin");
+    }
     NSDictionary *response = PluginReadURL(url, call.origin, MIN(5, call.deadline - NSProcessInfo.processInfo.systemUptime));
     if (!response) return JS_ThrowTypeError(ctx, "Plugin HTTPS request failed");
     JSValue result = JS_NewObject(ctx);
@@ -81,7 +86,8 @@ static JSValue PluginFetch(JSContext *ctx, JSValueConst selfValue, int argc, JSV
     return result;
 }
 
-static NSArray *RunPluginScript(NSString *script, NSArray *args, NSString *scraperID, NSURL *origin, NSTimeInterval limit) {
+static NSArray *RunPluginScript(NSString *script, NSArray *args, NSString *scraperID, NSURL *origin,
+    NSTimeInterval limit, BOOL *blockedOrigin) {
     NSUInteger codeLength = [script lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     if (!codeLength || codeLength > 1024 * 1024) return nil;
     NSData *argsJSON = [NSJSONSerialization dataWithJSONObject:args options:0 error:NULL];
@@ -160,5 +166,6 @@ static NSArray *RunPluginScript(NSString *script, NSArray *args, NSString *scrap
     JS_FreeValue(ctx, initialized);
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
+    if (blockedOrigin) *blockedOrigin = call.blockedOrigin;
     return output;
 }

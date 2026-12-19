@@ -1,22 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #import "PluginRuntime.inc"
+#import "PluginCompatibility.inc"
 #include <assert.h>
 
 int main(void) {
     @autoreleasepool {
         NSArray *args = @[@"42", @"tv", @2, @3];
         NSURL *origin = [NSURL URLWithString:@"https://my-addon.invalid/manifest.json"];
+        NSURL *nestedManifest = [NSURL URLWithString:@"https://my-addon.invalid/releases/v1/manifest.json?rev=9"];
+        NSURL *nestedScript = PluginScriptURL(nestedManifest, @"/providers/scraper.js");
+        assert([nestedScript.absoluteString isEqual:@"https://my-addon.invalid/releases/v1/providers/scraper.js"]);
+        assert(PluginSameOrigin(nestedScript, nestedManifest));
+        assert(!PluginSameOrigin(PluginScriptURL(nestedManifest, @"https://other.invalid/script.js"), nestedManifest));
+        assert(PluginArgumentsForTypes(args, @[@"Movie"]) == nil);
+        assert(PluginArgumentsForTypes(args, @[@"TV"]) == args);
+        NSArray *seriesArgs = PluginArgumentsForTypes(args, @[@"tv", @"Series"]);
+        assert(([seriesArgs isEqual:@[@"42", @"series", @2, @3]]));
         assert(PluginSameOrigin([NSURL URLWithString:@"https://my-addon.invalid:443/media"], origin));
         assert(!PluginSameOrigin([NSURL URLWithString:@"https://my-addon.invalid.evil.invalid/media"], origin));
         assert(!PluginSameOrigin([NSURL URLWithString:@"https://user@my-addon.invalid/media"], origin));
         NSString *script = @"exports.getStreams = async (id, type, season, episode) => [{ title: `${id}:${type}:${season}:${episode}`,"
             @"url:'https://example.invalid/video.mp4', subtitles:[{url:'https://example.invalid/fr.srt', language:'fra'}] }];";
-        NSArray *result = RunPluginScript(script, args, @"fixture", origin, 2);
+        NSArray *result = RunPluginScript(script, args, @"fixture", origin, 2, NULL);
         assert(result.count == 1 && [result.firstObject[@"title"] isEqual:@"42:tv:2:3"]);
         assert([result.firstObject[@"subtitles"] firstObject] != nil);
-        assert(!RunPluginScript(@"exports.getStreams = async () => await fetch('https://other.invalid/private')",
-            args, @"fixture", origin, 2));
-        assert(!RunPluginScript(@"while (true) {}", args, @"fixture", origin, 0.1));
+        NSArray *episodicResult = RunPluginScript(
+            @"exports.getStreams = (_, type) => type === 'series' ? [{url:'https://example.invalid/episode.mp4'}] : [];",
+            seriesArgs, @"fixture", origin, 2, NULL);
+        assert(episodicResult.count == 1);
+        BOOL blockedOrigin = NO;
+        NSArray *blocked = RunPluginScript(
+            @"exports.getStreams = async () => { try { await fetch('https://other.invalid/private') } catch (_) {} return [] }",
+            args, @"fixture", origin, 2, &blockedOrigin);
+        assert(blocked && !blocked.count && blockedOrigin);
+        assert(!RunPluginScript(@"while (true) {}", args, @"fixture", origin, 0.1, NULL));
     }
     return 0;
 }

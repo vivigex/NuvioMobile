@@ -628,13 +628,14 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     screen.resumeSeconds = self.resumeSeconds;
     NSArray *args = @[tmdb, series ? @"tv" : @"movie", self.seasonNumber ?: NSNull.null, self.episodeNumber ?: NSNull.null];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSArray *rows = CompatiblePluginSources(repositories, args);
+        NSString *emptyStatus = nil;
+        NSArray *rows = CompatiblePluginSources(repositories, args, &emptyStatus);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (![screen.cloudSelection isEqual:settings.cloudSelection]) {
                 [screen updateRows:@[] status:@"Le profil Cloud a changé."];
                 return;
             }
-            [screen updateRows:rows status:@"Aucune source HTTPS compatible fournie par les plugins."];
+            [screen updateRows:rows status:emptyStatus];
         });
     });
 }

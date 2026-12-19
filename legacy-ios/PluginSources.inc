@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #import "PluginRuntime.inc"
+#import "PluginCompatibility.inc"
 
 static NSString *PluginTMDB(NSDictionary *item) {
     NSString *identifier = Text(item[@"tmdbId"]);
@@ -9,34 +10,53 @@ static NSString *PluginTMDB(NSDictionary *item) {
     return identifier;
 }
 
-static NSArray *CompatiblePluginSources(NSArray *repositories, NSArray *args) {
+static NSArray *CompatiblePluginSources(NSArray *repositories, NSArray *args, NSString **emptyStatus) {
     NSMutableArray *sources = [NSMutableArray array];
+    NSMutableOrderedSet<NSString *> *reasons = [NSMutableOrderedSet orderedSet];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
     for (NSDictionary *repo in repositories) {
         if (deadline.timeIntervalSinceNow <= 0) break;
         NSURL *manifestURL = HTTPS(repo[@"url"]);
         NSDictionary *response = PluginReadURL(manifestURL, manifestURL, MIN(4, deadline.timeIntervalSinceNow));
-        if ([response[@"status"] integerValue] != 200) continue;
+        if ([response[@"status"] integerValue] != 200) {
+            [reasons addObject:@"dépôt inaccessible"];
+            continue;
+        }
         NSData *data = [Text(response[@"body"]) dataUsingEncoding:NSUTF8StringEncoding];
         id manifest = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-        if (![manifest isKindOfClass:NSDictionary.class]) continue;
+        if (![manifest isKindOfClass:NSDictionary.class] || !List(manifest[@"scrapers"]).count) {
+            [reasons addObject:@"manifeste de plugins invalide"];
+            continue;
+        }
         for (id scraper in List(manifest[@"scrapers"])) {
             if (deadline.timeIntervalSinceNow <= 0 || sources.count >= 100) break;
             if (![scraper isKindOfClass:NSDictionary.class] || [scraper[@"enabled"] isEqual:@NO]) continue;
             NSString *filename = Text(scraper[@"filename"]);
             if (!filename.length) continue;
-            NSArray *types = List(scraper[@"supportedTypes"]);
-            if (types.count && ![types containsObject:args[1]] &&
-                !([args[1] isEqual:@"tv"] && [types containsObject:@"series"])) continue;
-            NSURL *scriptURL = [NSURL URLWithString:filename relativeToURL:manifestURL].absoluteURL;
+            NSArray *scraperArgs = PluginArgumentsForTypes(args, List(scraper[@"supportedTypes"]));
+            if (!scraperArgs) continue;
+            NSURL *scriptURL = PluginScriptURL(manifestURL, filename);
+            if (scriptURL && !PluginSameOrigin(scriptURL, manifestURL)) {
+                [reasons addObject:@"script hébergé sur un autre domaine"];
+                continue;
+            }
             NSDictionary *code = PluginReadURL(scriptURL, manifestURL, MIN(4, deadline.timeIntervalSinceNow));
-            if ([code[@"status"] integerValue] != 200) continue;
-            NSArray *results = RunPluginScript(Text(code[@"body"]), args, Text(scraper[@"id"]), manifestURL,
-                MIN(7, deadline.timeIntervalSinceNow));
+            if ([code[@"status"] integerValue] != 200) {
+                [reasons addObject:@"script inaccessible"];
+                continue;
+            }
+            BOOL blockedOrigin = NO;
+            NSArray *results = RunPluginScript(Text(code[@"body"]), scraperArgs, Text(scraper[@"id"]), manifestURL,
+                MIN(7, deadline.timeIntervalSinceNow), &blockedOrigin);
+            if (blockedOrigin) [reasons addObject:@"requête vers un autre domaine bloquée"];
+            else if (!results) [reasons addObject:@"script non exécuté ou résultat invalide"];
             for (id stream in results) {
                 if (![stream isKindOfClass:NSDictionary.class] || !HTTPS(Text(stream[@"url"])) ||
                     ([stream[@"headers"] isKindOfClass:NSDictionary.class] && [stream[@"headers"] count]) ||
-                    Text(stream[@"clearKeys"]).length) continue;
+                    Text(stream[@"clearKeys"]).length) {
+                    [reasons addObject:@"format de source incompatible"];
+                    continue;
+                }
                 NSString *name = Text(stream[@"title"] ?: stream[@"name"]);
                 NSString *provider = Text(scraper[@"name"]);
                 if (!provider.length) provider = Text(repo[@"name"]);
@@ -45,6 +65,12 @@ static NSArray *CompatiblePluginSources(NSArray *repositories, NSArray *args) {
                 if (sources.count >= 100) break;
             }
         }
+    }
+    if (deadline.timeIntervalSinceNow <= 0) [reasons addObject:@"délai de recherche dépassé"];
+    if (emptyStatus && !sources.count) {
+        *emptyStatus = reasons.count
+            ? [NSString stringWithFormat:@"Aucune source lisible (%@).", [reasons.array componentsJoinedByString:@", "]]
+            : @"Les plugins n’ont renvoyé aucune source pour ce titre.";
     }
     return sources;
 }
