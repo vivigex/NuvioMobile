@@ -275,7 +275,7 @@ static NSArray *Titles(id entries, NSString *type) {
     });
 }
 - (void)chooseProfile:(UIButton *)button {
-    NSUInteger generation = ++self.generation;
+    NSUInteger generation = self.generation;
     button.enabled = NO;
     ProfileRequest(@"sync_pull_profiles", @{}, ^(id result) {
         button.enabled = YES;
@@ -285,8 +285,9 @@ static NSArray *Titles(id entries, NSString *type) {
         for (id profile in List(result)) {
             if (![profile isKindOfClass:NSDictionary.class] || ![profile[@"profile_index"] isKindOfClass:NSNumber.class]) continue;
             [picker addAction:[UIAlertAction actionWithTitle:Text(profile[@"name"]) style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                if (generation != self.generation || !AccountConnected()) return;
                 if ([profile[@"pin_enabled"] isEqual:@NO]) {
-                    [self loadProfile:profile generation:generation];
+                    [self loadProfile:profile generation:++self.generation];
                     return;
                 }
                 UIAlertController *pin = [UIAlertController alertControllerWithTitle:@"Code du profil" message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -301,7 +302,7 @@ static NSArray *Titles(id entries, NSString *type) {
                         if (generation != self.generation || !self.view.window) return;
                         id row = [answer isKindOfClass:NSDictionary.class] ? answer : List(answer).firstObject;
                         if ([row isKindOfClass:NSDictionary.class] && [row[@"unlocked"] isEqual:@YES]) {
-                            [self loadProfile:profile generation:generation];
+                            [self loadProfile:profile generation:++self.generation];
                         } else [self message:@"Le profil est verrouillé."];
                     });
                 }]];
