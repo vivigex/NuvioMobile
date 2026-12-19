@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Included after Screen to reuse the existing add-on browser and native player.
-static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
 static NSString *const SavedTitles = @"NuvioSavedTitles";
 static NSString *const RecentSearches = @"NuvioRecentSearches";
 static NSString *const CloudBrowseDidUpdate = @"NuvioCloudBrowseDidUpdate";
@@ -919,16 +918,7 @@ static NSArray *Titles(id entries, NSString *type) {
             @"id":item[@"resumeID"], @"type":item[@"type"], @"resumeSeconds":item[@"resumeSeconds"] ?: @0,
             @"season":item[@"season"] ?: NSNull.null, @"episode":item[@"episode"] ?: NSNull.null}] : @[];
     if (resumeRows.count) [screen updateRows:resumeRows status:nil];
-    NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
-    if (![item[@"id"] hasPrefix:@"tt"]) {
-        for (NSDictionary *addon in screen.addons) {
-            if (ProvidesResource(addon[@"manifest"], @"meta", item[@"type"], item[@"id"])) {
-                manifest = HTTPS(addon[@"url"]);
-                break;
-            }
-        }
-    }
-    GetJSON(Resource(manifest, @"meta", item[@"type"], item[@"id"]), ^(NSDictionary *json) {
+    GetJSON(TitleMetadataURL(item, screen.addons), ^(NSDictionary *json) {
         NSDictionary *meta = [json[@"meta"] isKindOfClass:NSDictionary.class] ? json[@"meta"] : @{};
         id tmdb = meta[@"moviedb_id"] ?: meta[@"tmdb_id"];
         if (!Text(media[@"tmdbId"]).length && [tmdb isKindOfClass:NSNumber.class]) media[@"tmdbId"] = [tmdb stringValue];
@@ -956,30 +946,21 @@ static NSArray *Titles(id entries, NSString *type) {
             [rows insertObject:@{@"name":@"Regarder", @"action":@"streams", @"id":item[@"id"], @"type":@"movie"}
                 atIndex:playPosition];
         } else {
-            NSMutableDictionary<NSNumber *, NSMutableArray *> *seasons = [NSMutableDictionary dictionary];
-            for (id video in List(meta[@"videos"])) {
-                if (![video isKindOfClass:NSDictionary.class] || !Text(video[@"id"]).length) continue;
-                NSNumber *season = [video[@"season"] isKindOfClass:NSNumber.class] ? video[@"season"] : @0;
-                if (!seasons[season]) seasons[season] = [NSMutableArray array];
-                NSString *name = [NSString stringWithFormat:@"Épisode %@  %@", video[@"episode"] ?: @"–", Text(video[@"title"])];
-                [seasons[season] addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series",
-                    @"season":season, @"episode":video[@"episode"] ?: NSNull.null}];
+            screen.seasons = SeasonRows(meta);
+            [rows addObjectsFromArray:screen.seasons];
+            NSDictionary *firstSeason = screen.seasons.firstObject;
+            for (NSDictionary *season in screen.seasons) {
+                if ([season[@"season"] integerValue] <= 0) continue;
+                firstSeason = season;
+                break;
             }
-            for (NSNumber *season in [seasons.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-                NSString *name = season.integerValue == 0 ? @"Épisodes spéciaux" : [NSString stringWithFormat:@"Saison %@", season];
-                NSArray *episodes = seasons[season];
-                [rows addObject:@{@"name":name, @"action":@"season", @"episodes":episodes,
-                    @"detail":[NSString stringWithFormat:@"%lu épisode(s)", (unsigned long)episodes.count]}];
-            }
-            NSNumber *firstSeason = [[seasons.allKeys sortedArrayUsingSelector:@selector(compare:)]
-                filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self > 0"]].firstObject;
-            NSMutableDictionary *firstEpisode = [seasons[firstSeason ?: @0].firstObject mutableCopy];
+            NSMutableDictionary *firstEpisode = [List(firstSeason[@"episodes"]).firstObject mutableCopy];
             if (firstEpisode) {
                 firstEpisode[@"detail"] = firstEpisode[@"name"];
                 firstEpisode[@"name"] = @"Regarder";
                 [rows insertObject:firstEpisode atIndex:playPosition];
             }
-            if (!seasons.count) [rows addObject:@{@"name":@"Aucun épisode disponible."}];
+            if (!screen.seasons.count) [rows addObject:@{@"name":@"Aucun épisode disponible."}];
         }
         NSMutableArray *cast = [NSMutableArray array];
         for (id person in List(meta[@"cast"])) {

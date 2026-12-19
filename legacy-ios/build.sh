@@ -31,6 +31,9 @@ echo "Subtitle cue tests passed."
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation "$source_dir/PlaybackStateTest.m" -o "$staging/playback-state-test"
 "$staging/playback-state-test"
 echo "Playback startup tests passed."
+xcrun --sdk macosx clang -fobjc-arc -framework Foundation "$source_dir/PlaybackSegmentsTest.m" -o "$staging/playback-segments-test"
+"$staging/playback-segments-test"
+echo "Playback segment tests passed."
 xcrun --sdk macosx clang -O1 -fobjc-arc "${quickjs_flags[@]}" "$source_dir/PluginRuntimeTest.m" \
     "${quickjs_sources[@]}" -framework Foundation -o "$staging/plugin-runtime-test"
 "$staging/plugin-runtime-test"
@@ -39,7 +42,7 @@ echo "Plugin runtime tests passed."
 xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" \
     -fobjc-arc -O2 -Werror=unguarded-availability -Werror=unguarded-availability-new \
     -Wl,-no_fixup_chains -framework UIKit -framework Foundation -framework AVKit \
-    -framework AVFoundation -framework CoreGraphics -framework CoreMedia \
+    -framework AVFoundation -framework CoreGraphics -framework CoreMedia -framework MediaPlayer \
     -framework Security -framework AuthenticationServices "${quickjs_flags[@]}" "$source_dir/main.m" \
     "${quickjs_sources[@]}" -o "$app/NuvioLegacy"
 xcrun --sdk iphoneos ibtool --compile "$app/LaunchScreen.storyboardc" \

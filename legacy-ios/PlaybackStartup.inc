@@ -3,6 +3,7 @@
 
 @interface PlayerStartup : NSObject
 @property (weak) AVPlayerViewController *controller;
+@property (weak) UIViewController *presenter;
 @property (strong) UIView *overlay;
 @property (strong) NSTimer *timer;
 @property NSTimeInterval startedAt;
@@ -16,7 +17,8 @@
 
 - (void)check {
     AVPlayerViewController *controller = self.controller;
-    if (!controller || controller.isBeingDismissed) {
+    UIViewController *presenter = self.presenter;
+    if (!controller || !presenter || presenter.isBeingDismissed) {
         [self.timer invalidate];
         self.timer = nil;
         return;
@@ -32,7 +34,7 @@
     self.timer = nil;
     [self.overlay removeFromSuperview];
     self.overlay = nil;
-    if (state == PlaybackStartupReady || !controller.presentingViewController) return;
+    if (state == PlaybackStartupReady || !presenter.presentingViewController) return;
 
     [controller.player pause];
     NSString *message = state == PlaybackStartupTimedOut
@@ -40,18 +42,20 @@
         : @"Le lecteur intégré n’a pas pu démarrer cette source. Le lien ou le format peut être incompatible.";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Lecture impossible"
         message:message preferredStyle:UIAlertControllerStyleAlert];
-    __weak AVPlayerViewController *weakController = controller;
+    __weak UIViewController *weakPresenter = presenter;
     [alert addAction:[UIAlertAction actionWithTitle:@"Retour aux sources" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
-            [weakController.presentingViewController dismissViewControllerAnimated:YES completion:nil];
+            [weakPresenter.presentingViewController dismissViewControllerAnimated:YES completion:nil];
         }]];
-    [controller presentViewController:alert animated:YES completion:nil];
+    UIViewController *visible = presenter.presentedViewController ?: presenter;
+    [visible presentViewController:alert animated:YES completion:nil];
 }
 @end
 
-static void ShowPlaybackStartup(AVPlayerViewController *controller, NSString *title) {
+static void ShowPlaybackStartup(AVPlayerViewController *controller, UIViewController *presenter, NSString *title) {
     PlayerStartup *startup = [PlayerStartup new];
     startup.controller = controller;
+    startup.presenter = presenter;
     startup.startedAt = NSProcessInfo.processInfo.systemUptime;
     UIView *container = controller.contentOverlayView;
     if (container) {

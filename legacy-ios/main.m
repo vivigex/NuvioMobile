@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <AVKit/AVKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <objc/runtime.h>
 
 static NSString *Text(id object) {
@@ -106,6 +107,44 @@ static NSString *WatchKey(NSDictionary *item) {
 #import "Subtitles.inc"
 #import "PlaybackStartup.inc"
 #import "PluginSources.inc"
+#import "PlayerControls.inc"
+
+static NSString *const CatalogHost = @"https://v3-cinemeta.strem.io";
+
+static NSURL *TitleMetadataURL(NSDictionary *item, NSArray *addons) {
+    NSString *identifier = Text(item[@"id"]);
+    NSString *type = Text(item[@"type"]);
+    NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
+    if (![identifier hasPrefix:@"tt"]) {
+        for (NSDictionary *addon in addons) {
+            if (!ProvidesResource(addon[@"manifest"], @"meta", type, identifier)) continue;
+            manifest = HTTPS(addon[@"url"]);
+            break;
+        }
+    }
+    return Resource(manifest, @"meta", type, identifier);
+}
+
+static NSArray<NSDictionary *> *SeasonRows(NSDictionary *metadata) {
+    NSMutableDictionary<NSNumber *, NSMutableArray *> *seasons = [NSMutableDictionary dictionary];
+    for (id video in List(metadata[@"videos"])) {
+        if (![video isKindOfClass:NSDictionary.class] || !Text(video[@"id"]).length) continue;
+        NSNumber *season = [video[@"season"] isKindOfClass:NSNumber.class] ? video[@"season"] : @0;
+        NSNumber *episode = [video[@"episode"] isKindOfClass:NSNumber.class] ? video[@"episode"] : nil;
+        if (!seasons[season]) seasons[season] = [NSMutableArray array];
+        NSString *name = [NSString stringWithFormat:@"Épisode %@  %@", episode ?: @"–", Text(video[@"title"])];
+        [seasons[season] addObject:@{@"name":name, @"action":@"streams", @"id":video[@"id"], @"type":@"series",
+            @"season":season, @"episode":episode ?: NSNull.null}];
+    }
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSNumber *season in [seasons.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSString *name = season.integerValue == 0 ? @"Épisodes spéciaux" : [NSString stringWithFormat:@"Saison %@", season];
+        NSArray *episodes = seasons[season];
+        [rows addObject:@{@"name":name, @"action":@"season", @"season":season, @"episodes":episodes,
+            @"detail":[NSString stringWithFormat:@"%lu épisode(s)", (unsigned long)episodes.count]}];
+    }
+    return rows;
+}
 
 static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     NSString *name = Text(manifest[@"name"]);
@@ -184,6 +223,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray *pluginSourceRows;
 @property (copy) NSString *addonSourceStatus;
 @property (copy) NSString *pluginSourceStatus;
+@property (copy) NSArray<NSDictionary *> *seasons;
+@property (copy) void (^selectPlayerEpisode)(NSDictionary *episode);
+@property (copy) NSString *playingEpisodeID;
 @end
 
 @implementation Screen
@@ -742,6 +784,48 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 - (void)play:(NSURL *)url {
     [self play:url cues:nil];
 }
+- (void)closePlayerEpisodeList {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)showEpisodesOnPlayer:(PlayerControls *)player {
+    if (player.presentedViewController) return;
+    Screen *picker = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    picker.title = @"Épisodes";
+    picker.mode = @"playerEpisodes";
+    picker.playingEpisodeID = self.videoID;
+    picker.status = @"Chargement des épisodes…";
+    picker.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+        target:picker action:@selector(closePlayerEpisodeList)];
+    picker.navigationItem.leftBarButtonItem.accessibilityLabel = @"Fermer les épisodes";
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:picker];
+    navigation.modalPresentationStyle = UIModalPresentationFormSheet;
+    navigation.navigationBar.barStyle = UIBarStyleBlack;
+    navigation.navigationBar.tintColor = UIColor.whiteColor;
+    __weak PlayerControls *weakPlayer = player;
+    __weak Screen *weakSelf = self;
+    picker.selectPlayerEpisode = ^(NSDictionary *episode) {
+        PlayerControls *active = weakPlayer;
+        Screen *source = weakSelf;
+        if ([episode[@"id"] isEqual:source.videoID]) {
+            [active dismissViewControllerAnimated:YES completion:nil];
+            return;
+        }
+        [active.video.player pause];
+        [source dismissViewControllerAnimated:YES completion:^{ [source openStreams:episode]; }];
+    };
+    [player presentViewController:navigation animated:YES completion:nil];
+    if (self.seasons.count) {
+        [picker updateRows:self.seasons status:nil];
+    } else {
+        GetJSON(TitleMetadataURL(self.media, self.addons), ^(NSDictionary *json) {
+            NSDictionary *metadata = [json[@"meta"] isKindOfClass:NSDictionary.class] ? json[@"meta"] : nil;
+            NSArray *seasons = SeasonRows(metadata);
+            if (seasons.count) weakSelf.seasons = seasons;
+            NSString *status = json ? @"Aucun épisode disponible." : @"Impossible de charger les épisodes.";
+            [picker updateRows:seasons status:seasons.count ? nil : status];
+        });
+    }
+}
 - (void)play:(NSURL *)url cues:(NSArray *)cues {
     if (!url) { [self notice:@"Le lien vidéo est indisponible."]; return; }
     UIViewController *presented = self.presentedViewController;
@@ -753,9 +837,18 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:NULL];
     AVPlayerViewController *controller = [AVPlayerViewController new];
     controller.player = [AVPlayer playerWithURL:url];
+    PlayerControls *player = [PlayerControls new];
+    player.video = controller;
+    if ([self.media[@"type"] isEqual:@"series"]) {
+        __weak Screen *weakSelf = self;
+        player.showEpisodes = ^(PlayerControls *active) { [weakSelf showEpisodesOnPlayer:active]; };
+    }
     if (self.videoID && self.media) {
         ResumePlayer *tracker = [ResumePlayer new];
-        tracker.media = self.media;
+        NSMutableDictionary *progressMedia = [self.media mutableCopy];
+        if (self.seasonNumber) progressMedia[@"season"] = self.seasonNumber;
+        if (self.episodeNumber) progressMedia[@"episode"] = self.episodeNumber;
+        tracker.media = progressMedia;
         tracker.videoID = self.videoID;
         tracker.player = controller.player;
         Screen *settings = self.settings;
@@ -802,22 +895,33 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
         tracker.observer = [controller.player addPeriodicTimeObserverForInterval:CMTimeMake(10, 1)
             queue:dispatch_get_main_queue() usingBlock:^(CMTime time) { [weakPlayer savePositionForClosing:NO]; }];
     }
-    controller.modalPresentationStyle = UIModalPresentationFullScreen;
-    [self presentViewController:controller animated:YES completion:^{
-        ShowPlaybackStartup(controller, Text(self.media[@"name"]));
+    player.modalPresentationStyle = UIModalPresentationFullScreen;
+    NSURL *segmentsURL = SegmentURL(Text(self.media[@"id"]), Text(self.media[@"type"]), self.seasonNumber, self.episodeNumber);
+    [self presentViewController:player animated:YES completion:^{
+        ShowPlaybackStartup(controller, player, Text(self.media[@"name"]));
         if (cues.count) ShowSubtitleOverlay(controller, cues);
         [controller.player play];
+        if (segmentsURL) {
+            __weak PlayerControls *weakPlayer = player;
+            GetJSON(segmentsURL, ^(NSDictionary *response) { weakPlayer.segments = PlaybackSegments(response); });
+        }
     }];
 }
 
-- (Screen *)openScreen:(NSString *)title mode:(NSString *)mode {
+- (Screen *)makeScreen:(NSString *)title mode:(NSString *)mode {
     Screen *screen = [[Screen alloc] initWithStyle:UITableViewStylePlain];
     screen.title = title;
     screen.mode = mode;
     screen.addons = self.addons;
     screen.settings = self.settings;
     screen.cloudSelection = self.cloudSelection;
+    screen.seasons = self.seasons;
     screen.status = @"Chargement…";
+    return screen;
+}
+
+- (Screen *)openScreen:(NSString *)title mode:(NSString *)mode {
+    Screen *screen = [self makeScreen:title mode:mode];
     [self.navigationController pushViewController:screen animated:YES];
     return screen;
 }
@@ -837,7 +941,17 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 }
 
 - (void)openStreams:(NSDictionary *)row {
-    Screen *screen = [self openScreen:@"Sources" mode:@"streams"];
+    Screen *screen = [self makeScreen:@"Sources" mode:@"streams"];
+    UINavigationController *navigation = self.navigationController;
+    NSMutableArray<UIViewController *> *pages = [navigation.viewControllers mutableCopy];
+    if ([self.mode isEqual:@"subtitles"] && pages.count > 1) [pages removeLastObject];
+    UIViewController *previous = pages.lastObject;
+    if ([previous isKindOfClass:Screen.class] && [((Screen *)previous).mode isEqual:@"streams"]) {
+        [pages replaceObjectAtIndex:pages.count - 1 withObject:screen];
+        [navigation setViewControllers:pages animated:YES];
+    } else {
+        [navigation pushViewController:screen animated:YES];
+    }
     screen.media = self.media;
     screen.videoID = row[@"id"];
     screen.resourceType = row[@"type"] ?: @"movie";
@@ -904,7 +1018,8 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     cell.detailTextLabel.text = row[@"detail"];
     BOOL playable = [row[@"action"] isEqual:@"play"];
     BOOL hasOptions = playable && (CanDownload(HTTPS(Text(row[@"url"]))) || [self sourceHasSubtitles:row]);
-    cell.accessoryType = hasOptions ? UITableViewCellAccessoryDetailButton :
+    cell.accessoryType = [row[@"id"] isEqual:self.playingEpisodeID] ? UITableViewCellAccessoryCheckmark :
+        hasOptions ? UITableViewCellAccessoryDetailButton :
         (row[@"action"] && !playable ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone);
     cell.selectionStyle = row ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
     return cell;
@@ -1003,9 +1118,12 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
     } else if ([action isEqualToString:@"season"]) {
         Screen *season = [self openScreen:row[@"name"] mode:@"season"];
         season.media = self.media;
+        season.selectPlayerEpisode = self.selectPlayerEpisode;
+        season.playingEpisodeID = self.playingEpisodeID;
         [season updateRows:row[@"episodes"] status:nil];
     } else if ([action isEqualToString:@"streams"]) {
-        [self openStreams:row];
+        if (self.selectPlayerEpisode) self.selectPlayerEpisode(row);
+        else [self openStreams:row];
     } else if ([action isEqualToString:@"play"]) {
         [self play:HTTPS(Text(row[@"url"]))];
     } else if ([action isEqualToString:@"playSubtitle"]) {
