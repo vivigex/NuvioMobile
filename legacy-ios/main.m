@@ -274,6 +274,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (strong) NSMutableDictionary<NSString *, NSSet<NSString *> *> *pluginHostPermissions;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
 @property (copy) NSString *cloudProgressRequest;
+@property (copy) NSString *cloudProgressWritingSelection;
 @property (copy) NSArray<NSDictionary *> *traktProgress;
 @property (copy) NSArray<NSDictionary *> *cloudLibrary;
 @property (strong) NSMutableSet<NSString *> *pendingCloudLibraryKeys;
@@ -1707,6 +1708,50 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         });
     }
 }
+- (void)flushPendingProgress {
+    NSString *selection = self.cloudSelection;
+    NSString *scope = self.profileStorageScope;
+    NSNumber *profile = self.cloudProfile;
+    if (!profile || !selection.length || !scope.length || UsesTraktResume() || !AccountConnected() ||
+        [self.cloudProgressWritingSelection isEqual:selection]) return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *key = ProfileStorageKey(PendingCloudProgressKey, scope);
+    NSDictionary *pending = [defaults dictionaryForKey:key];
+    NSString *identity = pending.allKeys.firstObject;
+    if (!identity) return;
+    NSDictionary *record = pending[identity];
+    NSDictionary *entry = record[@"progress"];
+    self.cloudProgressWritingSelection = selection;
+    __weak Screen *weakSelf = self;
+    ProfileRequest(@"sync_push_watch_progress", @{@"p_profile_id":profile, @"p_entries":@[entry]}, ^(id result) {
+        Screen *active = weakSelf;
+        if ([active.cloudProgressWritingSelection isEqual:selection]) active.cloudProgressWritingSelection = nil;
+        if (!result || ![selection isEqual:active.cloudSelection]) return;
+        AcknowledgePendingProgress(defaults, scope, identity, record);
+        if ([record[@"completed"] boolValue] && !active.syncingWatched) {
+            NSMutableDictionary *watched = [WatchedEntry(entry[@"content_id"], entry[@"content_type"], record[@"title"],
+                entry[@"season"], entry[@"episode"]) mutableCopy];
+            if (watched) {
+                watched[@"watched_at"] = entry[@"last_watched"];
+                ProfileRequest(@"sync_push_watched_items", @{@"p_profile_id":profile, @"p_items":@[watched],
+                    @"p_origin_client_id":NuvioSyncOrigin()}, ^(id response) {
+                    Screen *current = weakSelf;
+                    if (!response || ![selection isEqual:current.cloudSelection]) return;
+                    current.cloudWatchedRevision++;
+                    current.watchedSnapshotDate = nil;
+                    if (current.cloudWatched) {
+                        NSMutableDictionary *known = [current.cloudWatched mutableCopy];
+                        known[identity] = watched;
+                        current.cloudWatched = known;
+                    }
+                    [NSNotificationCenter.defaultCenter postNotificationName:CloudWatchedDidUpdate object:current];
+                });
+            }
+        }
+        [active flushPendingProgress];
+    });
+}
+
 - (void)play:(NSURL *)url cues:(NSArray *)cues {
     if (!url) { [self notice:@"Le lien vidéo est indisponible."]; return; }
     UIViewController *presented = self.presentedViewController;
@@ -1764,7 +1809,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             __weak Screen *weakSettings = settings;
             tracker.syncProgress = ^(double elapsed, double duration) {
                 Screen *current = weakSettings;
-                if (![selection isEqual:current.cloudSelection] || !current.cloudProfile) return;
+                NSString *scope = current.profileStorageScope;
+                if (![selection isEqual:current.cloudSelection] || !current.cloudProfile || !scope.length) return;
+                NSDictionary *identity = WatchedEntry(contentID, type, watchTitle, season, episode);
+                if (!identity) return;
                 NSMutableDictionary *entry = [@{@"content_id":contentID, @"content_type":type, @"video_id":videoID,
                     @"position":@((long long)(elapsed * 1000)), @"duration":@((long long)(duration * 1000)),
                     @"last_watched":@((long long)(NSDate.date.timeIntervalSince1970 * 1000))} mutableCopy];
@@ -1772,27 +1820,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
                     entry[@"season"] = season;
                     entry[@"episode"] = episode;
                 }
-                NSNumber *profile = current.cloudProfile;
-                ProfileRequest(@"sync_push_watch_progress", @{@"p_profile_id":profile, @"p_entries":@[entry]}, ^(id result) {
-                    Screen *active = weakSettings;
-                    if (!result || elapsed < duration - 2 || ![selection isEqual:active.cloudSelection] || active.syncingWatched) return;
-                    NSMutableDictionary *watched = [WatchedEntry(contentID, type, watchTitle, season, episode) mutableCopy];
-                    if (!watched) return;
-                    watched[@"watched_at"] = entry[@"last_watched"];
-                    ProfileRequest(@"sync_push_watched_items", @{@"p_profile_id":profile, @"p_items":@[watched],
-                        @"p_origin_client_id":NuvioSyncOrigin()}, ^(id response) {
-                        Screen *settings = weakSettings;
-                        if (!response || ![selection isEqual:settings.cloudSelection]) return;
-                        settings.cloudWatchedRevision++;
-                        settings.watchedSnapshotDate = nil;
-                        if (settings.cloudWatched) {
-                            NSMutableDictionary *known = [settings.cloudWatched mutableCopy];
-                            known[WatchedEntryKey(watched)] = watched;
-                            settings.cloudWatched = known;
-                        }
-                        [NSNotificationCenter.defaultCenter postNotificationName:CloudWatchedDidUpdate object:settings];
-                    });
-                });
+                StorePendingProgress(NSUserDefaults.standardUserDefaults, scope, WatchedEntryKey(identity),
+                    @{@"progress":entry, @"title":watchTitle, @"completed":@(elapsed >= duration - 2)});
+                [current flushPendingProgress];
             };
         }
         static char trackerKey;

@@ -14,6 +14,25 @@ int main(void) {
         NSCAssert(![ProfileStorageScope(@{@"profile_index":@1}, @"link-one") isEqual:
             ProfileStorageScope(@{@"profile_index":@1}, @"link-two")], @"An index alone is scoped to the current account link");
         NSCAssert([ProfileStorageKey(@"progress", nil) isEqual:@"progress"], @"Keep legacy local data available to the guest");
+        NSString *suite = [@"org.nuviolegacy.progress-test." stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        NSString *pendingKey = ProfileStorageKey(PendingCloudProgressKey, firstScope);
+        NSString *otherKey = ProfileStorageKey(PendingCloudProgressKey,
+            ProfileStorageScope(@{@"id":secondProfile}, @"link-one"));
+        NSDictionary *firstWrite = @{@"progress":@{@"position":@10000, @"last_watched":@100}, @"completed":@NO};
+        NSDictionary *newerWrite = @{@"progress":@{@"position":@21000, @"last_watched":@200}, @"completed":@NO};
+        StorePendingProgress(defaults, firstScope, @"episode", firstWrite);
+        NSUserDefaults *reopened = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        NSCAssert([[reopened dictionaryForKey:pendingKey][@"episode"] isEqual:firstWrite],
+                  @"A pending position retains its original timestamp when read back");
+        NSCAssert(![reopened dictionaryForKey:otherKey], @"Only the matching profile can read a pending position");
+        StorePendingProgress(reopened, firstScope, @"episode", newerWrite);
+        AcknowledgePendingProgress(reopened, firstScope, @"episode", firstWrite);
+        NSCAssert([[reopened dictionaryForKey:pendingKey][@"episode"] isEqual:newerWrite],
+                  @"An older acknowledgement cannot clear a newer position");
+        AcknowledgePendingProgress(reopened, firstScope, @"episode", newerWrite);
+        NSCAssert([reopened dictionaryForKey:pendingKey].count == 0, @"Clear only the acknowledged position");
+        [defaults removePersistentDomainForName:suite];
         NSDate *early = [NSDate dateWithTimeIntervalSince1970:100];
         NSDate *late = [NSDate dateWithTimeIntervalSince1970:200];
         NSDictionary *local = @{

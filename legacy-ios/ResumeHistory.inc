@@ -14,6 +14,23 @@ static NSString *ProfileStorageKey(NSString *key, NSString *scope) {
     return scope.length ? [NSString stringWithFormat:@"%@.%@", key, scope] : key;
 }
 
+static NSString *const PendingCloudProgressKey = @"NuvioPendingCloudProgress";
+
+static void StorePendingProgress(NSUserDefaults *defaults, NSString *scope, NSString *identity, NSDictionary *record) {
+    NSString *key = ProfileStorageKey(PendingCloudProgressKey, scope);
+    NSMutableDictionary *pending = [[defaults dictionaryForKey:key] mutableCopy] ?: [NSMutableDictionary dictionary];
+    pending[identity] = record;
+    [defaults setObject:pending forKey:key];
+}
+
+static void AcknowledgePendingProgress(NSUserDefaults *defaults, NSString *scope, NSString *identity, NSDictionary *sent) {
+    NSString *key = ProfileStorageKey(PendingCloudProgressKey, scope);
+    NSMutableDictionary *pending = [[defaults dictionaryForKey:key] mutableCopy];
+    if (![pending[identity] isEqual:sent]) return;
+    [pending removeObjectForKey:identity];
+    [defaults setObject:pending forKey:key];
+}
+
 static NSDate *ResumeDate(NSDictionary *item) {
     id date = item[@"resumeDate"];
     return [date isKindOfClass:NSDate.class] ? date : NSDate.distantPast;

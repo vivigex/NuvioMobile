@@ -205,6 +205,8 @@ static NSArray *Titles(id entries, NSString *type) {
             name:CloudProgressDidUpdate object:self.settings];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resumeProviderChanged:)
             name:ResumeProviderDidChange object:self.settings];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshPendingProgress:)
+            name:UIApplicationDidBecomeActiveNotification object:nil];
         [self loadCatalogs:@""];
     }
     if (self.page == 2) {
@@ -224,6 +226,9 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)refreshSelectedProgress {
     if (UsesTraktResume()) [self readTraktResume];
     else [self readCloudProgress];
+}
+- (void)refreshPendingProgress:(NSNotification *)notification {
+    [self.settings flushPendingProgress];
 }
 - (void)cloudProgressDidUpdate:(NSNotification *)notification {
     if (self.page == 0) [self refreshProgress];
@@ -595,6 +600,7 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)readCloudProgress {
     Screen *settings = self.settings;
+    [settings flushPendingProgress];
     NSString *selection = settings.cloudSelection;
     NSNumber *profile = settings.cloudProfile;
     if (!profile || !selection.length || !AccountConnected() || settings.cloudProgressRequest.length) return;
