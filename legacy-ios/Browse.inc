@@ -2,6 +2,7 @@
 // Included after Screen to reuse the existing add-on browser and native player.
 static NSString *const RecentSearches = @"NuvioRecentSearches";
 static NSString *const CloudBrowseDidUpdate = @"NuvioCloudBrowseDidUpdate";
+static NSString *const CloudProgressDidUpdate = @"NuvioCloudProgressDidUpdate";
 
 static UILabel *Caption(CGFloat size, BOOL bold) {
     UILabel *label = [UILabel new];
@@ -151,7 +152,6 @@ static NSArray *Titles(id entries, NSString *type) {
 @property BOOL attemptedRememberedProfile;
 @property (copy) void (^finishStartupProfile)(void);
 @property BOOL loadingCloudProfile;
-@property (copy) NSString *progressRequest;
 @property (copy) NSString *traktResumeRequest;
 @property (copy) NSString *searchStorageScope;
 @property (strong) UIView *resumeStatus;
@@ -200,11 +200,15 @@ static NSArray *Titles(id entries, NSString *type) {
     if (self.page == 0) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudBrowseDidUpdate:)
             name:CloudBrowseDidUpdate object:self.settings];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudProgressDidUpdate:)
+            name:CloudProgressDidUpdate object:self.settings];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resumeProviderChanged:)
             name:ResumeProviderDidChange object:self.settings];
         [self loadCatalogs:@""];
     }
     if (self.page == 2) {
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudProgressDidUpdate:)
+            name:CloudProgressDidUpdate object:self.settings];
         UIRefreshControl *refresh = [UIRefreshControl new];
         [refresh addTarget:self action:@selector(refreshCloudLibrary) forControlEvents:UIControlEventValueChanged];
         self.scroll.refreshControl = refresh;
@@ -214,7 +218,15 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)refreshCatalogs {
     [self loadCatalogs:@""];
+    [self refreshSelectedProgress];
+}
+- (void)refreshSelectedProgress {
     if (UsesTraktResume()) [self readTraktResume];
+    else [self readCloudProgress];
+}
+- (void)cloudProgressDidUpdate:(NSNotification *)notification {
+    if (self.page == 0) [self refreshProgress];
+    else if (!self.loadingCloudProfile) [self displayCloudLibrary];
 }
 - (void)cloudBrowseDidUpdate:(NSNotification *)notification {
     if (![self.loadedAddons isEqualToArray:[self.settings playbackAddons]]) [self loadCatalogs:@""];
@@ -222,7 +234,7 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)resumeProviderChanged:(NSNotification *)notification {
     self.traktResumeRequest = nil;
-    if (UsesTraktResume()) [self readTraktResume];
+    [self refreshSelectedProgress];
     [self refreshProgress];
 }
 - (void)viewDidAppear:(BOOL)animated {
@@ -260,7 +272,7 @@ static NSArray *Titles(id entries, NSString *type) {
         NSArray *addons = [self.settings playbackAddons];
         if (![self.loadedAddons isEqualToArray:addons]) [self loadCatalogs:@""];
         [self refreshProgress];
-        if (UsesTraktResume()) [self readTraktResume];
+        [self refreshSelectedProgress];
     }
     if (self.page == 2) {
         if (self.loadingCloudProfile && self.settings.cloudProfile) return;
@@ -351,6 +363,7 @@ static NSArray *Titles(id entries, NSString *type) {
 - (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
     self.loadingCloudProfile = YES;
     self.settings.cloudProgress = nil;
+    self.settings.cloudProgressRequest = nil;
     self.settings.cloudAddons = nil;
     self.settings.cloudPlugins = nil;
     self.settings.cloudLibrary = nil;
@@ -382,6 +395,7 @@ static NSArray *Titles(id entries, NSString *type) {
     }
     if (self.loadingCloudProfile) return;
     self.loadingCloudProfile = YES;
+    [self readCloudProgress];
     [self readLibrary:@{@"profile_index":profile} offset:0 items:[NSMutableArray array]
         generation:self.generation revision:self.settings.cloudLibraryRevision];
 }
@@ -400,7 +414,7 @@ static NSArray *Titles(id entries, NSString *type) {
             [self.scroll.refreshControl endRefreshing];
             [self displayCloudLibrary];
             [self message:@"Impossible d’actualiser la bibliothèque Nuvio."];
-            [self readCloudProgress:profile library:self.settings.cloudLibrary ?: @[] generation:generation];
+            if (self.view.window) [self readCloudProgress];
             return;
         }
         for (id entry in result) {
@@ -420,7 +434,7 @@ static NSArray *Titles(id entries, NSString *type) {
             self.settings.cloudLibrary = items;
             [self displayCloudLibrary];
             [NSNotificationCenter.defaultCenter postNotificationName:CloudLibraryDidUpdate object:self.settings];
-            [self readCloudProgress:profile library:items generation:generation];
+            if (self.view.window && !self.settings.cloudProgress) [self readCloudProgress];
         }
     });
 }
@@ -572,19 +586,21 @@ static NSArray *Titles(id entries, NSString *type) {
         [history updateRows:rows status:[result isKindOfClass:NSArray.class] ? @"Aucun titre dans l’historique." : @"Historique indisponible."];
     });
 }
-- (void)readCloudProgress:(NSDictionary *)profile library:(NSArray *)library generation:(NSUInteger)generation {
-    NSString *selection = self.settings.cloudSelection;
+- (void)readCloudProgress {
+    Screen *settings = self.settings;
+    NSString *selection = settings.cloudSelection;
+    NSNumber *profile = settings.cloudProfile;
+    if (!profile || !selection.length || !AccountConnected() || settings.cloudProgressRequest.length) return;
     NSString *request = NSUUID.UUID.UUIDString;
-    self.progressRequest = request;
-    ProfileRequest(@"sync_pull_watch_progress", @{@"p_profile_id":profile[@"profile_index"], @"p_limit":@24}, ^(id result) {
-        if (generation != self.generation || ![selection isEqual:self.settings.cloudSelection] ||
-            ![request isEqual:self.progressRequest]) return;
+    settings.cloudProgressRequest = request;
+    ProfileRequest(@"sync_pull_watch_progress", @{@"p_profile_id":profile, @"p_limit":@24}, ^(id result) {
+        if (![selection isEqual:settings.cloudSelection] || ![request isEqual:settings.cloudProgressRequest]) return;
         if (![result isKindOfClass:NSArray.class]) {
-            [self message:@"Progression Cloud indisponible."];
+            settings.cloudProgressRequest = nil;
             return;
         }
         NSMutableDictionary *saved = [NSMutableDictionary dictionary];
-        for (NSDictionary *item in library) saved[item[@"id"]] = item;
+        for (NSDictionary *item in settings.cloudLibrary) saved[item[@"id"]] = item;
         NSMutableArray *progress = [NSMutableArray array];
         for (id entry in List(result)) {
             if (![entry isKindOfClass:NSDictionary.class]) continue;
@@ -609,11 +625,11 @@ static NSArray *Titles(id entries, NSString *type) {
             if ([entry[@"episode"] isKindOfClass:NSNumber.class]) resume[@"episode"] = entry[@"episode"];
             [progress addObject:resume];
         }
-        [self enrichProgress:progress generation:generation request:request];
+        [self enrichProgress:progress selection:selection request:request];
     });
 }
-- (void)enrichProgress:(NSArray<NSMutableDictionary *> *)progress generation:(NSUInteger)generation request:(NSString *)request {
-    NSString *selection = self.settings.cloudSelection;
+- (void)enrichProgress:(NSArray<NSMutableDictionary *> *)progress selection:(NSString *)selection request:(NSString *)request {
+    Screen *settings = self.settings;
     dispatch_group_t group = dispatch_group_create();
     NSURL *manifest = HTTPS([CatalogHost stringByAppendingString:@"/manifest.json"]);
     for (NSMutableDictionary *item in progress) {
@@ -628,11 +644,10 @@ static NSArray *Titles(id entries, NSString *type) {
         });
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        if (generation != self.generation || ![selection isEqual:self.settings.cloudSelection] ||
-            ![request isEqual:self.progressRequest]) return;
-        self.settings.cloudProgress = progress;
-        [NSNotificationCenter.defaultCenter postNotificationName:CloudBrowseDidUpdate object:self.settings];
-        [self displayCloudLibrary];
+        if (![selection isEqual:settings.cloudSelection] || ![request isEqual:settings.cloudProgressRequest]) return;
+        settings.cloudProgressRequest = nil;
+        settings.cloudProgress = progress;
+        [NSNotificationCenter.defaultCenter postNotificationName:CloudProgressDidUpdate object:settings];
     });
 }
 - (void)readCloudAddons:(NSDictionary *)profile generation:(NSUInteger)generation {

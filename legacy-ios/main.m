@@ -273,6 +273,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (strong) NSMutableSet<NSString *> *enabledPluginURLs;
 @property (strong) NSMutableDictionary<NSString *, NSSet<NSString *> *> *pluginHostPermissions;
 @property (copy) NSArray<NSDictionary *> *cloudProgress;
+@property (copy) NSString *cloudProgressRequest;
 @property (copy) NSArray<NSDictionary *> *traktProgress;
 @property (copy) NSArray<NSDictionary *> *cloudLibrary;
 @property (strong) NSMutableSet<NSString *> *pendingCloudLibraryKeys;
@@ -1161,6 +1162,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             }
             WritePluginPermissions(permissions);
             settings.cloudProgress = nil;
+            settings.cloudProgressRequest = nil;
             settings.cloudLibrary = nil;
             settings.pendingCloudLibraryKeys = nil;
             settings.cloudLibraryRevision++;
