@@ -5,6 +5,7 @@
 #undef main
 
 static NSString *const BipBopName = @"Apple Bip Bop";
+static NSString *const AddedRepository = @"https://new.example.invalid/manifest.json";
 
 @interface PlaybackSmokeTest : UIResponder <UIApplicationDelegate>
 @property (strong) UIWindow *window;
@@ -84,7 +85,67 @@ static void WriteResult(NSString *result) {
 }
 @end
 
+@interface RecommendationSmokeScreen : Screen
+@end
+
+@implementation RecommendationSmokeScreen
+- (NSDictionary *)readSourceManifest:(NSURL *)url {
+    NSString *language = [url.host isEqual:@"other.example.invalid"] ? @"en" : @"fr-CA";
+    return @{@"scrapers":@[@{@"id":@"fixture", @"filename":@"fixture.js", @"contentLanguage":@[language]}]};
+}
+
+- (void)askURL:(NSString *)title placeholder:(NSString *)placeholder addon:(BOOL)addon submit:(void (^)(NSURL *))submit {
+    submit(HTTPS(AddedRepository));
+}
+@end
+
 @implementation PlaybackSmokeTest
+- (void)runRecommendations {
+    [NSUserDefaults.standardUserDefaults setObject:@"fr" forKey:PreferredSourceLanguageKey];
+    self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    NSMutableArray *repositories = [NSMutableArray arrayWithArray:@[
+        @{@"name":@"En français", @"url":@"https://french.example.invalid/manifest.json"},
+        @{@"name":@"En anglais", @"url":@"https://other.example.invalid/manifest.json"}
+    ]];
+    for (NSUInteger index = 0; index < 7; index++) {
+        [repositories addObject:@{@"name":@"Autre dépôt", @"url":
+            [NSString stringWithFormat:@"https://fixture-%lu.example.invalid/manifest.json", (unsigned long)index]}];
+    }
+    self.sourceSettings.localPlugins = repositories;
+    RecommendationSmokeScreen *screen = [[RecommendationSmokeScreen alloc] initWithStyle:UITableViewStylePlain];
+    screen.settings = self.sourceSettings;
+    screen.mode = @"recommendedSources";
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController = [[UINavigationController alloc] initWithRootViewController:screen];
+    [self.window makeKeyAndVisible];
+
+    __block BOOL added = NO;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 10;
+    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+        NSArray *names = [screen.rows valueForKey:@"name"];
+        if (!added && [names containsObject:@"En français"] && ![names containsObject:@"En anglais"]) {
+            NSUInteger index = [screen.rows indexOfObjectPassingTest:^BOOL(NSDictionary *row, NSUInteger idx, BOOL *stop) {
+                return [row[@"action"] isEqual:@"addPlugin"];
+            }];
+            if (index != NSNotFound) {
+                added = YES;
+                [screen tableView:screen.tableView didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:index inSection:0]];
+            }
+        } else if (added && [names containsObject:@"new.example.invalid"]) {
+            [timer invalidate];
+            BOOL saved = [[List([NSUserDefaults.standardUserDefaults objectForKey:LocalPluginsKey]) valueForKey:@"url"]
+                containsObject:AddedRepository];
+            BOOL enabled = [self.sourceSettings.enabledPluginURLs containsObject:AddedRepository];
+            WriteResult(saved && !enabled ? @"PASS recommended-sources filters automatically and surfaces a new repository before authorization" :
+                @"FAIL recommended-sources invalid persistence or authorization state");
+        }
+        if (NSProcessInfo.processInfo.systemUptime >= deadline && timer.valid) {
+            [timer invalidate];
+            WriteResult(@"FAIL recommended-sources did not surface the expected repositories");
+        }
+    }];
+}
+
 - (void)runStartupProfile {
     self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
     StartupProfileSmokeBrowse *library = [StartupProfileSmokeBrowse new];
@@ -135,6 +196,10 @@ static void WriteResult(NSString *result) {
     NSString *mode = NSProcessInfo.processInfo.arguments.lastObject;
     if ([mode isEqualToString:@"startup-profile"]) {
         [self runStartupProfile];
+        return YES;
+    }
+    if ([mode isEqualToString:@"recommended-sources"]) {
+        [self runRecommendations];
         return YES;
     }
     if ([mode isEqualToString:@"sources-hls"]) {

@@ -300,6 +300,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) void (^selectPlayerTrack)(NSDictionary *track);
 @property (copy) NSArray<NSDictionary *> *scannedRepositories;
 @property (copy) NSArray<NSDictionary *> *sourceManifests;
+@property (copy) NSString *prioritySourceRepositoryURL;
 @property NSUInteger sourceRepositoryOffset;
 @property BOOL scanningSourceManifests;
 @end
@@ -814,7 +815,12 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     if ([self.mode isEqual:@"setup"]) [self reloadSetup];
-    else if ([self.mode isEqual:@"recommendedSources"]) [self reloadRecommendedSources];
+    else if ([self.mode isEqual:@"recommendedSources"]) {
+        NSArray *repositories = [self recommendationRepositories];
+        if ((repositories.count || self.scannedRepositories.count) &&
+            ![self.scannedRepositories isEqualToArray:repositories]) [self scanSourceLanguages];
+        else [self reloadRecommendedSources];
+    }
 }
 - (void)cloudLibraryChanged:(NSNotification *)notification {
     [self updateCloudLibraryButton];
@@ -1046,6 +1052,18 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     [self updateRows:rows status:nil];
 }
 
+- (NSArray<NSDictionary *> *)recommendationRepositories {
+    NSArray *repositories = [self.settings allPlugins];
+    if (!self.prioritySourceRepositoryURL.length) return repositories;
+    NSUInteger index = [[repositories valueForKey:@"url"] indexOfObject:self.prioritySourceRepositoryURL];
+    if (index == NSNotFound || index == 0) return repositories;
+    NSMutableArray *ordered = [repositories mutableCopy];
+    NSDictionary *first = ordered[index];
+    [ordered removeObjectAtIndex:index];
+    [ordered insertObject:first atIndex:0];
+    return ordered;
+}
+
 - (void)reloadRecommendedSources {
     if (!SameSourceSession(self, self.settings)) {
         [self updateRows:@[] status:@"Le profil a changé."];
@@ -1063,15 +1081,15 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
           @"detail":@"Extension de sous-titres multilingue", @"action":hasSubtitles ? @"cloudProviders" : @"setupSubtitles"},
         @{@"name":@"Essayer le lecteur", @"detail":@"Vidéo de test Apple · pistes audio et sous-titres", @"action":@"playSample"}
     ]];
-    NSArray *repositories = self.scannedRepositories ?: [self.settings allPlugins];
+    NSArray *repositories = self.scannedRepositories ?: [self recommendationRepositories];
     if (self.scanningSourceManifests) {
         [rows addObject:@{@"name":@"Lecture des manifestes des dépôts…"}];
     } else if (repositories.count) {
-        NSString *action = @"Lire les langues de mes dépôts";
-        if (self.sourceRepositoryOffset) action = self.sourceRepositoryOffset < repositories.count ? @"Vérifier les dépôts suivants" : @"Relire mes dépôts";
+        NSString *action = self.sourceRepositoryOffset < repositories.count ? @"Vérifier les dépôts suivants" : @"Relire mes dépôts";
         [rows addObject:@{@"name":action, @"detail":@"Consulte les manifestes HTTPS de tes dépôts.", @"action":@"scanSourceLanguages"}];
-    } else {
-        [rows addObject:@{@"name":@"Ajouter ou retrouver mes dépôts", @"detail":@"Les recommandations utilisent les dépôts configurés.", @"action":@"cloudProviders"}];
+    }
+    if (!self.scanningSourceManifests) {
+        [rows addObject:@{@"name":@"Ajouter un dépôt de plugins", @"detail":@"Colle l’adresse de son manifeste pour vérifier les langues proposées.", @"action":@"addPlugin"}];
     }
     NSUInteger matches = 0;
     for (NSDictionary *entry in self.sourceManifests) {
@@ -1094,11 +1112,20 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     [self updateRows:rows status:nil];
 }
 
+- (NSDictionary *)readSourceManifest:(NSURL *)url {
+    NSDictionary *response = PluginReadURL(url, url, 4);
+    NSData *data = [Text(response[@"body"]) dataUsingEncoding:NSUTF8StringEncoding];
+    if (![response[@"status"] isEqual:@200] || !data.length) return nil;
+    id manifest = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [manifest isKindOfClass:NSDictionary.class] && [manifest[@"scrapers"] isKindOfClass:NSArray.class] ? manifest : nil;
+}
+
 - (void)scanSourceLanguages {
     Screen *settings = self.settings;
     if (self.scanningSourceManifests || !SameSourceSession(self, settings)) return;
-    if (!self.scannedRepositories || self.sourceRepositoryOffset >= self.scannedRepositories.count) {
-        self.scannedRepositories = [settings allPlugins];
+    NSArray *current = [self recommendationRepositories];
+    if (![self.scannedRepositories isEqualToArray:current] || self.sourceRepositoryOffset >= current.count) {
+        self.scannedRepositories = current;
         self.sourceRepositoryOffset = 0;
         self.sourceManifests = @[];
     }
@@ -1114,12 +1141,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         if (!url) continue;
         dispatch_group_enter(group);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            NSDictionary *response = PluginReadURL(url, url, 4);
-            NSData *data = [Text(response[@"body"]) dataUsingEncoding:NSUTF8StringEncoding];
-            id manifest = [response[@"status"] isEqual:@200] && data.length ?
-                [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            NSDictionary *manifest = [self readSourceManifest:url];
             dispatch_async(dispatch_get_main_queue(), ^{
-                if ([manifest isKindOfClass:NSDictionary.class] && [manifest[@"scrapers"] isKindOfClass:NSArray.class]) {
+                if (manifest) {
                     results[entry[@"url"]] = @{@"manifest":manifest, @"repository":entry};
                 }
                 dispatch_group_leave(group);
@@ -1132,6 +1156,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         if (!active) return;
         active.scanningSourceManifests = NO;
         if (SameSourceSession(active, settings)) {
+            if (![active.scannedRepositories isEqualToArray:[active recommendationRepositories]]) {
+                [active scanSourceLanguages];
+                return;
+            }
             NSMutableArray *combined = [active.sourceManifests mutableCopy];
             for (NSDictionary *entry in repositories) {
                 NSDictionary *result = results[entry[@"url"]];
@@ -1145,10 +1173,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 }
 
 - (void)showRecommendedSources {
-    Screen *screen = [self openScreen:@"Sources recommandées" mode:@"recommendedSources"];
+    Screen *screen = [self makeScreen:@"Sources recommandées" mode:@"recommendedSources"];
     screen.settings = self.settings ?: self;
     screen.cloudSelection = screen.settings.cloudSelection;
-    [screen reloadRecommendedSources];
+    [self.navigationController pushViewController:screen animated:YES];
 }
 
 - (Screen *)setupScreen {
@@ -1542,7 +1570,11 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [plugins addObject:@{@"name":url.host, @"url":url.absoluteString}];
         settings.localPlugins = plugins;
         [NSUserDefaults.standardUserDefaults setObject:plugins forKey:LocalPluginsKey];
-        [self reloadSourcesSettings];
+        if ([self.mode isEqual:@"recommendedSources"]) {
+            self.prioritySourceRepositoryURL = url.absoluteString;
+            [self scanSourceLanguages];
+        }
+        else [self reloadSourcesSettings];
     }];
 }
 
