@@ -12,17 +12,7 @@ app="$staging/Payload/NuvioLegacy.app"
 mkdir -p "$app"
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 
-quickjs_version=2026-06-04
-quickjs_sha256=b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a
-quickjs_archive="$staging/quickjs.tar.xz"
-curl --silent --show-error --fail --location --retry 2 --max-time 60 \
-    "https://bellard.org/quickjs/quickjs-$quickjs_version.tar.xz" -o "$quickjs_archive"
-printf '%s  %s\n' "$quickjs_sha256" "$quickjs_archive" | shasum -a 256 -c -
-tar -xJf "$quickjs_archive" -C "$staging"
-quickjs_dir="$staging/quickjs-$quickjs_version"
-quickjs_flags=(-I "$quickjs_dir" -D_GNU_SOURCE "-DCONFIG_VERSION=\"$quickjs_version\"")
-quickjs_sources=("$quickjs_dir/quickjs.c" "$quickjs_dir/dtoa.c" "$quickjs_dir/libregexp.c"
-    "$quickjs_dir/libunicode.c" "$quickjs_dir/cutils.c")
+source "$source_dir/prepare-quickjs.sh"
 cp "$quickjs_dir/LICENSE" "$app/QuickJS-LICENSE.txt"
 
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation "$source_dir/SubtitleCuesTest.m" -o "$staging/subtitle-cues-test"
@@ -37,6 +27,9 @@ echo "Playback segment tests passed."
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation "$source_dir/ResumeHistoryTest.m" -o "$staging/resume-history-test"
 "$staging/resume-history-test"
 echo "Resume history tests passed."
+xcrun --sdk macosx clang -fobjc-arc -framework Foundation "$source_dir/AccountRequestsTest.m" -o "$staging/account-requests-test"
+"$staging/account-requests-test"
+echo "Account request tests passed."
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation "$source_dir/WatchedSelectionTest.m" -o "$staging/watched-selection-test"
 "$staging/watched-selection-test"
 echo "Watched selection tests passed."

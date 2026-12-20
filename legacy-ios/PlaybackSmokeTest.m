@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#import <UIKit/UIKit.h>
-#import <AVKit/AVKit.h>
-#import <objc/runtime.h>
-#import "PlaybackStartup.inc"
+// Compile the production Sources screen and player into the simulator harness.
+#define main NuvioLegacyMain
+#import "main.m"
+#undef main
+
+static NSString *const BipBopName = @"Apple Bip Bop";
 
 @interface PlaybackSmokeTest : UIResponder <UIApplicationDelegate>
 @property (strong) UIWindow *window;
+@property (strong) Screen *sourceSettings;
 @end
 
 static void WriteResult(NSString *result) {
@@ -14,15 +17,91 @@ static void WriteResult(NSString *result) {
     [[result stringByAppendingString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
+@interface SourcePlaybackSmokeScreen : Screen
+@property BOOL testedSelection;
+@end
+
+@implementation SourcePlaybackSmokeScreen
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.testedSelection) return;
+    self.testedSelection = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSIndexPath *index = [NSIndexPath indexPathForRow:0 inSection:0];
+        UITableView *table = self.tableView;
+        [table layoutIfNeeded];
+        UITableViewCell *cell = [table cellForRowAtIndexPath:index];
+        if (![cell.textLabel.text isEqualToString:BipBopName] || cell.accessoryType != UITableViewCellAccessoryDetailButton) {
+            WriteResult(@"FAIL sources-hls expected the Bip Bop row with a separate options button");
+            return;
+        }
+
+        [table.delegate tableView:table didSelectRowAtIndexPath:index];
+        UIViewController *presented = self.presentedViewController;
+        if (![presented isKindOfClass:PlayerControls.class]) {
+            WriteResult([NSString stringWithFormat:@"FAIL sources-hls expected internal player, got %@",
+                presented ? NSStringFromClass(presented.class) : @"no presented controller"]);
+            return;
+        }
+
+        AVPlayerViewController *controller = ((PlayerControls *)presented).video;
+        AVPlayer *player = controller.player;
+        AVPlayerItem *item = player.currentItem;
+        AVAsset *asset = item.asset;
+        NSString *actualURL = [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL.absoluteString : nil;
+        if (![actualURL isEqualToString:AppleSampleStream]) {
+            WriteResult([NSString stringWithFormat:@"FAIL sources-hls unexpected player URL: %@", actualURL]);
+            return;
+        }
+
+        __block double firstPosition = CMTimeGetSeconds(player.currentTime);
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 35;
+        [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+            double position = CMTimeGetSeconds(player.currentTime);
+            if (!isfinite(firstPosition)) firstPosition = position;
+            BOOL controls = controller.view.window && controller.showsPlaybackControls;
+            if (controls && position > firstPosition + 0.25) {
+                [timer invalidate];
+                WriteResult([NSString stringWithFormat:@"PASS sources-hls exact URL, controls visible, advanced %.2f s",
+                    position - firstPosition]);
+            } else if (item.status == AVPlayerItemStatusFailed || NSProcessInfo.processInfo.systemUptime >= deadline) {
+                [timer invalidate];
+                WriteResult([NSString stringWithFormat:@"FAIL sources-hls start=%.2f current=%.2f controls=%d error=%@",
+                    firstPosition, position, controls, item.error.localizedDescription]);
+            }
+        }];
+    });
+}
+@end
+
 @implementation PlaybackSmokeTest
+- (void)runSourcePlayback {
+    self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    SourcePlaybackSmokeScreen *sources = [[SourcePlaybackSmokeScreen alloc] initWithStyle:UITableViewStylePlain];
+    sources.settings = self.sourceSettings;
+    sources.title = @"Sources";
+    sources.mode = @"streams";
+    // A track makes the options button available. Selecting the row must still play directly.
+    sources.addonSourceRows = @[@{@"name":BipBopName, @"action":@"play", @"url":AppleSampleStream,
+        @"subtitles":@[@{@"lang":@"eng", @"url":@"https://example.invalid/fixture.vtt"}]}];
+    [sources renderSources];
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController = [[UINavigationController alloc] initWithRootViewController:sources];
+    [self.window makeKeyAndVisible];
+}
+
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     NSString *mode = NSProcessInfo.processInfo.arguments.lastObject;
+    if ([mode isEqualToString:@"sources-hls"]) {
+        [self runSourcePlayback];
+        return YES;
+    }
     BOOL hls = [mode hasPrefix:@"hls-"];
     double seconds = [mode hasSuffix:@"seconds"] ? 8 : 0;
     double percent = [mode isEqual:@"percent"] ? 25 : 0;
     double expected = percent > 0 ? 5 : seconds;
     NSURL *url = hls ?
-        [NSURL URLWithString:@"https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8"] :
+        [NSURL URLWithString:AppleSampleStream] :
         [NSBundle.mainBundle URLForResource:@"video" withExtension:@"mp4"];
     if (!url) {
         WriteResult(@"FAIL fixture missing");

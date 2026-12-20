@@ -25,9 +25,14 @@ cat > "$app/Info.plist" <<'PLIST'
 PLIST
 
 sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+
+source "$source_dir/prepare-quickjs.sh"
+
 xcrun --sdk iphonesimulator clang -target "$(uname -m)-apple-ios18.0-simulator" -isysroot "$sdk" \
-    -fobjc-arc -framework UIKit -framework Foundation -framework AVKit -framework AVFoundation -framework CoreMedia \
-    "$source_dir/PlaybackSmokeTest.m" -o "$app/PlaybackSmokeTest"
+    -fobjc-arc -O1 -framework UIKit -framework Foundation -framework AVKit \
+    -framework AVFoundation -framework CoreGraphics -framework CoreMedia -framework MediaPlayer \
+    -framework Security -framework AuthenticationServices "${quickjs_flags[@]}" "$source_dir/PlaybackSmokeTest.m" \
+    "${quickjs_sources[@]}" -o "$app/PlaybackSmokeTest"
 codesign --force --sign - "$app"
 
 device="$(xcrun simctl list devices available --json | python3 -c '
@@ -48,7 +53,7 @@ xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
 container="$(xcrun simctl get_app_container "$device" "$bundle_id" data)"
 result="$container/Documents/playback-result.txt"
-for mode in fresh seconds percent hls-fresh hls-seconds; do
+for mode in fresh seconds percent sources-hls hls-fresh hls-seconds; do
     if [[ -f "$result" ]]; then mv "$result" "$staging/previous-result.txt"; fi
     xcrun simctl launch "$device" "$bundle_id" "$mode"
     for attempt in {1..45}; do

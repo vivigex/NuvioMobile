@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #import <Security/Security.h>
+#import "AccountRequests.inc"
+
+static NSUInteger AccountConnection;
 
 // The public client key is bundled with the app. Session data stays in Keychain.
 @interface NuvioAccountSessionDelegate : NSObject <NSURLSessionTaskDelegate>
@@ -32,7 +35,15 @@ static BOOL StoreSession(NSDictionary *session) {
     NSMutableDictionary *query = AccountQuery();
     query[(__bridge id)kSecValueData] = data;
     query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
-    return SecItemAdd((__bridge CFDictionaryRef)query, NULL) == errSecSuccess;
+    if (SecItemAdd((__bridge CFDictionaryRef)query, NULL) != errSecSuccess) return NO;
+    AccountConnection++;
+    return YES;
+}
+
+static BOOL ForgetSession(void) {
+    if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) != errSecSuccess) return NO;
+    AccountConnection++;
+    return YES;
 }
 
 static NSDictionary *ReadSession(void) {
@@ -41,7 +52,10 @@ static NSDictionary *ReadSession(void) {
     CFTypeRef value = NULL;
     if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &value) != errSecSuccess) return nil;
     NSData *data = CFBridgingRelease(value);
-    return [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    id session = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![session isKindOfClass:NSDictionary.class] || !Text(session[@"access_token"]).length ||
+        !Text(session[@"refresh_token"]).length) return nil;
+    return session;
 }
 
 static void SendAccountRequest(NSString *path, NSDictionary *params, NSString *bearer, void (^done)(NSInteger,id)) {
@@ -71,25 +85,22 @@ static void AccountRequest(NSString *path, NSDictionary *params, void (^done)(id
 }
 
 static void SignedAccountRequest(NSString *path, NSDictionary *params, void (^done)(id)) {
-    NSDictionary *session = ReadSession();
-    if (!session) { done(nil); return; }
-    SendAccountRequest(path, params, session[@"access_token"], ^(NSInteger status, id value) {
-        if (![ReadSession() isEqual:session]) { done(nil); return; }
-        if (status != 401) { done(value); return; }
-        AccountRequest(@"/auth/v1/token?grant_type=refresh_token", @{@"refresh_token":session[@"refresh_token"]}, ^(id tokens) {
-            if (![ReadSession() isEqual:session] || ![tokens isKindOfClass:NSDictionary.class] ||
-                !Text(tokens[@"access_token"]).length || !Text(tokens[@"refresh_token"]).length) { done(nil); return; }
-            NSDictionary *renewed = @{@"access_token":tokens[@"access_token"], @"refresh_token":tokens[@"refresh_token"]};
-            NSData *data = [NSJSONSerialization dataWithJSONObject:renewed options:0 error:NULL];
+    static AccountRequests *requests;
+    if (!requests) {
+        requests = [AccountRequests new];
+        requests.read = ^{ return ReadSession(); };
+        requests.connection = ^{ return AccountConnection; };
+        requests.save = ^BOOL(NSDictionary *session) {
+            NSData *data = [NSJSONSerialization dataWithJSONObject:session options:0 error:NULL];
+            if (!data) return NO;
             NSDictionary *update = @{(__bridge id)kSecValueData:data};
-            if (SecItemUpdate((__bridge CFDictionaryRef)AccountQuery(), (__bridge CFDictionaryRef)update) != errSecSuccess) {
-                done(nil); return;
-            }
-            SendAccountRequest(path, params, renewed[@"access_token"], ^(NSInteger code, id retried) {
-                done([ReadSession() isEqual:renewed] ? retried : nil);
-            });
-        });
-    });
+            return SecItemUpdate((__bridge CFDictionaryRef)AccountQuery(), (__bridge CFDictionaryRef)update) == errSecSuccess;
+        };
+        requests.send = ^(NSString *requestPath, NSDictionary *body, NSString *bearer, AccountHTTPReply reply) {
+            SendAccountRequest(requestPath, body, bearer, reply);
+        };
+    }
+    [requests request:path params:params done:done];
 }
 static void ProfileRequest(NSString *rpc, NSDictionary *params, void (^done)(id)) {
     SignedAccountRequest([@"/rest/v1/rpc/" stringByAppendingString:rpc], params, done);

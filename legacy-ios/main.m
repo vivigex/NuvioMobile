@@ -448,15 +448,25 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     return NO;
 }
 
+- (void)playSource:(NSDictionary *)row {
+    NSURL *url = HTTPS(Text(row[@"url"]));
+    if (!url) {
+        [self notice:@"Cette source ne fournit pas de lien vidéo HTTPS valide."];
+        return;
+    }
+    self.subtitleSource = row;
+    [self play:url];
+}
+
 - (void)choosePlayback:(NSDictionary *)row {
     NSURL *url = HTTPS(Text(row[@"url"]));
     if (!url) { [self notice:@"Cette source ne fournit pas de lien vidéo HTTPS valide."]; return; }
     BOOL hasSubtitles = [self sourceHasSubtitles:row];
-    if (!CanDownload(url) && !hasSubtitles) { [self play:url]; return; }
+    if (!CanDownload(url) && !hasSubtitles) { [self playSource:row]; return; }
     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Source vidéo"
         message:nil preferredStyle:UIAlertControllerStyleAlert];
     [menu addAction:[UIAlertAction actionWithTitle:@"Regarder" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        [self play:url];
+        [self playSource:row];
     }]];
     if (hasSubtitles) {
         [menu addAction:[UIAlertAction actionWithTitle:@"Choisir les sous-titres" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -1151,7 +1161,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             message:@"Cet iPad est associé à ton compte. Tu peux choisir un profil dans Bibliothèque." preferredStyle:UIAlertControllerStyleAlert];
         [sheet addAction:[UIAlertAction actionWithTitle:@"Fermer" style:UIAlertActionStyleCancel handler:nil]];
         [sheet addAction:[UIAlertAction actionWithTitle:@"Déconnecter cet iPad" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            if (SecItemDelete((__bridge CFDictionaryRef)AccountQuery()) != errSecSuccess) return;
+            if (!ForgetSession()) return;
             [NSUserDefaults.standardUserDefaults removeObjectForKey:@"NuvioRememberedProfile"];
             [NSUserDefaults.standardUserDefaults removeObjectForKey:AccountLinkKey];
             settings.cloudAddons = nil;
@@ -1765,7 +1775,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     player.modalPresentationStyle = UIModalPresentationFullScreen;
     NSURL *segmentsURL = SegmentURL(Text(self.media[@"id"]), Text(self.media[@"type"]), self.seasonNumber, self.episodeNumber);
     [self presentViewController:player animated:YES completion:^{
-        ShowPlaybackStartup(controller, player, Text(self.media[@"name"]), resumeSeconds, resumePercent, ^(double startPosition) {
+        NSString *title = Text(self.media[@"name"]);
+        if (!title.length) title = Text(self.subtitleSource[@"name"]);
+        ShowPlaybackStartup(controller, player, title, resumeSeconds, resumePercent, ^(double startPosition) {
             ResumePlayer *tracker = resumeTracker;
             tracker.initialPosition = startPosition;
             tracker.lastSentPosition = startPosition;
@@ -1892,6 +1904,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
     cell.textLabel.numberOfLines = row[@"action"] ? 2 : 0;
     cell.detailTextLabel.text = row[@"detail"];
     BOOL playable = [row[@"action"] isEqual:@"play"];
+    cell.accessibilityHint = playable ? @"Ouvre cette source dans le lecteur intégré." : nil;
     BOOL hasOptions = playable && (CanDownload(HTTPS(Text(row[@"url"]))) || [self sourceHasSubtitles:row]);
     cell.accessoryType = [row[@"id"] isEqual:self.playingEpisodeID] ? UITableViewCellAccessoryCheckmark :
         hasOptions ? UITableViewCellAccessoryDetailButton :
@@ -2015,7 +2028,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [downloads reloadDownloads];
     } else if ([action isEqualToString:@"video"]) {
         [self askURL:row[@"name"] placeholder:@"https://…" addon:NO submit:^(NSURL *url) {
-            [self choosePlayback:@{@"name":url.lastPathComponent ?: @"Vidéo", @"url":url.absoluteString}];
+            [self playSource:@{@"name":url.lastPathComponent ?: @"Vidéo", @"url":url.absoluteString}];
         }];
     } else if ([action isEqualToString:@"catalog"]) {
         [self openCatalog:row];
@@ -2029,8 +2042,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         if (self.selectPlayerEpisode) self.selectPlayerEpisode(row);
         else [self openStreams:row];
     } else if ([action isEqualToString:@"play"]) {
-        self.subtitleSource = row;
-        [self play:HTTPS(Text(row[@"url"]))];
+        [self playSource:row];
     } else if ([action isEqualToString:@"playerTrack"]) {
         if (self.selectPlayerTrack) self.selectPlayerTrack(row);
     } else if ([action isEqualToString:@"playSubtitle"]) {
