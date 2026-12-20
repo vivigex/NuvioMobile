@@ -106,6 +106,7 @@ static NSString *const CloudLibraryDidUpdate = @"NuvioCloudLibraryDidUpdate";
 static NSString *const CloudWatchedDidUpdate = @"NuvioCloudWatchedDidUpdate";
 static NSString *const CloudBrowseDidUpdate = @"NuvioCloudBrowseDidUpdate";
 static NSString *const CloudSourcesDidUpdate = @"NuvioCloudSourcesDidUpdate";
+static NSString *const CloudSourcesCacheAccount = @"cloud-sources-cache";
 static NSString *const WatchedTitlesKey = @"NuvioManuallyWatchedTitles";
 static NSString *const LocalPluginsKey = @"NuvioLegacyPluginRepositories";
 static NSString *const DisabledAddonsKey = @"NuvioLegacyDisabledAddonURLs";
@@ -272,6 +273,7 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray<NSDictionary *> *cloudPlugins;
 @property (copy) void (^refreshCloudSources)(void);
 @property (copy) NSString *cloudSourcesStatus;
+@property (copy) NSString *cloudSourcesCacheScope;
 @property BOOL cloudSourcesRefreshing;
 @property (copy) NSArray<NSDictionary *> *localPlugins;
 @property (strong) NSMutableSet<NSString *> *disabledAddonURLs;
@@ -1222,7 +1224,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             settings.cloudPlugins = nil;
             settings.refreshCloudSources = nil;
             settings.cloudSourcesStatus = nil;
+            settings.cloudSourcesCacheScope = nil;
             settings.cloudSourcesRefreshing = NO;
+            SecItemDelete((__bridge CFDictionaryRef)AccountJSONQuery(CloudSourcesCacheAccount));
             NSMutableDictionary *permissions = ReadPluginPermissions();
             for (NSString *scope in permissions.allKeys) {
                 if ([scope hasPrefix:@"profile:"]) [permissions removeObjectForKey:scope];

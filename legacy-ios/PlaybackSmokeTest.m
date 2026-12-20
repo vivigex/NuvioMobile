@@ -125,6 +125,27 @@ static void WriteResult(NSString *result) {
 @end
 
 @implementation PlaybackSmokeTest
+- (void)runCloudSourceCache {
+    NSString *scope = CloudSourcesCacheScope(@"link-a", @"profile.A", @{});
+    BOOL scoped = scope.length &&
+        ![scope isEqual:CloudSourcesCacheScope(@"link-b", @"profile.A", @{})] &&
+        ![scope isEqual:CloudSourcesCacheScope(@"link-a", @"profile.B", @{})] &&
+        ![scope isEqual:CloudSourcesCacheScope(@"link-a", @"profile.A", @{@"uses_primary_addons":@YES})] &&
+        ![scope isEqual:CloudSourcesCacheScope(@"link-a", @"profile.A", @{@"uses_primary_plugins":@YES})];
+    NSDictionary *addon = @{@"url":@"https://catalog.example.invalid/manifest.json", @"name":@"Catalogue",
+        @"manifest":@{@"resources":@[@"catalog"]}, @"data":[NSData data]};
+    NSDictionary *plugin = @{@"url":@"https://plugins.example.invalid/manifest.json", @"name":@"Dépôt"};
+    NSDictionary *snapshot = CloudSourcesSnapshot(@[addon], @[plugin]);
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:NULL];
+    NSDictionary *decoded = encoded ? [NSJSONSerialization JSONObjectWithData:encoded options:0 error:NULL] : nil;
+    NSArray *restoredAddons = CloudCachedSources(decoded[@"addons"], YES);
+    BOOL restored = [restoredAddons.firstObject[@"manifest"] isEqual:addon[@"manifest"]] &&
+        [CloudCachedSources(decoded[@"plugins"], NO) isEqual:@[plugin]] &&
+        CloudCachedSources(@[plugin], YES).count == 0;
+    WriteResult(scoped && restored ? @"PASS cloud-source-cache restores manifest definitions and isolates profiles and account links" :
+        @"FAIL cloud-source-cache invalid scope or definitions");
+}
+
 - (void)runCloudLoad {
     self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
     CloudLoadSmokeBrowse *browse = [CloudLoadSmokeBrowse new];
@@ -267,6 +288,10 @@ static void WriteResult(NSString *result) {
     }
     if ([mode isEqualToString:@"cloud-load"]) {
         [self runCloudLoad];
+        return YES;
+    }
+    if ([mode isEqualToString:@"cloud-source-cache"]) {
+        [self runCloudSourceCache];
         return YES;
     }
     if ([mode isEqualToString:@"recommended-sources"]) {

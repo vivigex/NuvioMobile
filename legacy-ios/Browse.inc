@@ -3,6 +3,31 @@
 static NSString *const RecentSearches = @"NuvioRecentSearches";
 static NSString *const CloudProgressDidUpdate = @"NuvioCloudProgressDidUpdate";
 
+static NSString *CloudSourcesCacheScope(NSString *accountLink, NSString *profileScope, NSDictionary *profile) {
+    if (!accountLink.length || !profileScope.length) return nil;
+    return [NSString stringWithFormat:@"%@/%@/%@/%@", accountLink, profileScope,
+        [profile[@"uses_primary_addons"] isEqual:@YES] ? @"primary" : @"own",
+        [profile[@"uses_primary_plugins"] isEqual:@YES] ? @"primary" : @"own"];
+}
+
+static NSArray *CloudCachedSources(id sources, BOOL addons) {
+    NSMutableArray *valid = [NSMutableArray array];
+    for (id source in List(sources)) {
+        if (![source isKindOfClass:NSDictionary.class] || !HTTPS(Text(source[@"url"])) ||
+            !Text(source[@"name"]).length || (addons && ![source[@"manifest"] isKindOfClass:NSDictionary.class])) continue;
+        [valid addObject:source];
+    }
+    return valid;
+}
+
+static NSDictionary *CloudSourcesSnapshot(NSArray *addons, NSArray *plugins) {
+    NSMutableArray *definitions = [NSMutableArray array];
+    for (NSDictionary *addon in addons) {
+        [definitions addObject:@{@"url":addon[@"url"], @"name":addon[@"name"], @"manifest":addon[@"manifest"]}];
+    }
+    return @{@"addons":definitions, @"plugins":plugins ?: @[]};
+}
+
 static UILabel *Caption(CGFloat size, BOOL bold) {
     UILabel *label = [UILabel new];
     label.textColor = UIColor.whiteColor;
@@ -386,6 +411,15 @@ static NSArray *Titles(id entries, NSString *type) {
         [defaults setObject:accountLink forKey:AccountLinkKey];
     }
     self.settings.profileStorageScope = ProfileStorageScope(profile, accountLink);
+    NSString *sourceScope = CloudSourcesCacheScope(accountLink, self.settings.profileStorageScope, profile);
+    self.settings.cloudSourcesCacheScope = sourceScope;
+    if (sourceScope.length) {
+        id snapshot = ReadAccountJSON(CloudSourcesCacheAccount)[sourceScope];
+        if ([snapshot isKindOfClass:NSDictionary.class]) {
+            self.settings.cloudAddons = CloudCachedSources(snapshot[@"addons"], YES);
+            self.settings.cloudPlugins = CloudCachedSources(snapshot[@"plugins"], NO);
+        }
+    }
     if ([profile[@"pin_enabled"] isEqual:@NO]) [defaults setObject:profile[@"profile_index"] forKey:@"NuvioRememberedProfile"];
     else [defaults removeObjectForKey:@"NuvioRememberedProfile"];
     [self clearResults];
@@ -683,6 +717,15 @@ static NSArray *Titles(id entries, NSString *type) {
         if (![selection isEqual:settings.cloudSelection]) return;
         settings.cloudSourcesRefreshing = NO;
         settings.cloudSourcesStatus = issues.count ? [issues componentsJoinedByString:@" "] : @"Sources Cloud à jour.";
+        NSString *scope = settings.cloudSourcesCacheScope;
+        if (scope.length && (settings.cloudAddons || settings.cloudPlugins)) {
+            NSMutableDictionary *cache = ReadAccountJSON(CloudSourcesCacheAccount);
+            NSDictionary *snapshot = CloudSourcesSnapshot(settings.cloudAddons, settings.cloudPlugins);
+            if (![cache[scope] isEqual:snapshot]) {
+                cache[scope] = snapshot;
+                WriteAccountJSON(CloudSourcesCacheAccount, cache);
+            }
+        }
         [settings reloadHome];
         [NSNotificationCenter.defaultCenter postNotificationName:CloudBrowseDidUpdate object:settings];
         [NSNotificationCenter.defaultCenter postNotificationName:CloudSourcesDidUpdate object:settings];
