@@ -48,7 +48,7 @@ xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
 container="$(xcrun simctl get_app_container "$device" "$bundle_id" data)"
 result="$container/Documents/playback-result.txt"
-for mode in fresh seconds percent; do
+for mode in fresh seconds percent hls-fresh hls-seconds; do
     if [[ -f "$result" ]]; then mv "$result" "$staging/previous-result.txt"; fi
     xcrun simctl launch "$device" "$bundle_id" "$mode"
     for attempt in {1..45}; do

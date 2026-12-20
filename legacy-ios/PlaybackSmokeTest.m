@@ -11,16 +11,19 @@
 static void WriteResult(NSString *result) {
     NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *path = [documents stringByAppendingPathComponent:@"playback-result.txt"];
-    [result writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [[result stringByAppendingString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
 @implementation PlaybackSmokeTest
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     NSString *mode = NSProcessInfo.processInfo.arguments.lastObject;
-    double seconds = [mode isEqual:@"seconds"] ? 8 : 0;
+    BOOL hls = [mode hasPrefix:@"hls-"];
+    double seconds = [mode hasSuffix:@"seconds"] ? 8 : 0;
     double percent = [mode isEqual:@"percent"] ? 25 : 0;
     double expected = percent > 0 ? 5 : seconds;
-    NSURL *url = [NSBundle.mainBundle URLForResource:@"video" withExtension:@"mp4"];
+    NSURL *url = hls ?
+        [NSURL URLWithString:@"https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8"] :
+        [NSBundle.mainBundle URLForResource:@"video" withExtension:@"mp4"];
     if (!url) {
         WriteResult(@"FAIL fixture missing");
         return YES;
@@ -41,7 +44,7 @@ static void WriteResult(NSString *result) {
         ShowPlaybackStartup(controller, controller, @"Playback fixture", seconds, percent, ^(double startPosition) {
             double firstPosition = CMTimeGetSeconds(weakController.player.currentTime);
             BOOL controls = weakController.showsPlaybackControls;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (hls ? 3 : 1) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 double current = CMTimeGetSeconds(weakController.player.currentTime);
                 BOOL resumed = fabs(startPosition - expected) < 0.3 && firstPosition >= expected - 0.3;
                 BOOL advanced = current > firstPosition + 0.25;
