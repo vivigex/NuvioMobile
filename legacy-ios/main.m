@@ -1039,7 +1039,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         @{@"name":@"Configurer TMDB", @"detail":TMDBToken().length ? @"Jeton enregistré sur cet iPad" :
           @"Facultatif · identifie les titres pour les plugins", @"action":@"setupTMDB"}
     ]];
-    if (self.finishSetup) [rows addObject:@{@"name":@"Continuer vers l’accueil", @"action":@"finishSetup"}];
+    if (self.finishSetup) {
+        NSString *next = AccountConnected() && !self.settings.cloudProfile ? @"Choisir un profil Nuvio" : @"Continuer vers l’accueil";
+        [rows addObject:@{@"name":next, @"action":@"finishSetup"}];
+    }
     [self updateRows:rows status:nil];
 }
 

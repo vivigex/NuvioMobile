@@ -74,7 +74,48 @@ static void WriteResult(NSString *result) {
 }
 @end
 
+@interface StartupProfileSmokeBrowse : Browse
+@property (copy) void (^profilePickerRequested)(void);
+@end
+
+@implementation StartupProfileSmokeBrowse
+- (void)chooseProfile:(UIButton *)button {
+    if (self.profilePickerRequested) self.profilePickerRequested();
+}
+@end
+
 @implementation PlaybackSmokeTest
+- (void)runStartupProfile {
+    self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    StartupProfileSmokeBrowse *library = [StartupProfileSmokeBrowse new];
+    library.settings = self.sourceSettings;
+    library.page = 2;
+    BrowseTabs *root = [BrowseTabs new];
+    root.viewControllers = @[
+        [[UINavigationController alloc] initWithRootViewController:[UIViewController new]],
+        [[UINavigationController alloc] initWithRootViewController:[UIViewController new]],
+        [[UINavigationController alloc] initWithRootViewController:library],
+        [[UINavigationController alloc] initWithRootViewController:[UIViewController new]]
+    ];
+    [root showPage:3];
+    __weak BrowseTabs *weakRoot = root;
+    __weak StartupProfileSmokeBrowse *weakLibrary = library;
+    library.profilePickerRequested = ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL opensBeforeHome = weakRoot.selectedIndex == 2;
+            [weakLibrary completeStartupProfile];
+            BOOL returnedHome = weakRoot.selectedIndex == 0;
+            WriteResult(opensBeforeHome && returnedHome ?
+                @"PASS startup-profile opens the picker and returns Home on completion" :
+                @"FAIL startup-profile unexpected tab before or after selection");
+        });
+    };
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController = root;
+    [self.window makeKeyAndVisible];
+    [root showStartupProfilePicker];
+}
+
 - (void)runSourcePlayback {
     self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
     SourcePlaybackSmokeScreen *sources = [[SourcePlaybackSmokeScreen alloc] initWithStyle:UITableViewStylePlain];
@@ -92,6 +133,10 @@ static void WriteResult(NSString *result) {
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     NSString *mode = NSProcessInfo.processInfo.arguments.lastObject;
+    if ([mode isEqualToString:@"startup-profile"]) {
+        [self runStartupProfile];
+        return YES;
+    }
     if ([mode isEqualToString:@"sources-hls"]) {
         [self runSourcePlayback];
         return YES;

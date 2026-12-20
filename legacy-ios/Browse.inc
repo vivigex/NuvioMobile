@@ -1212,6 +1212,14 @@ static NSArray *Titles(id entries, NSString *type) {
         tabs.selectedSegmentIndex = page;
     }
 }
+- (void)showStartupProfilePicker {
+    UINavigationController *library = self.viewControllers[2];
+    Browse *browse = (Browse *)library.viewControllers.firstObject;
+    browse.attemptedRememberedProfile = NO;
+    __weak BrowseTabs *weakSelf = self;
+    browse.finishStartupProfile = ^{ [weakSelf showPage:0]; };
+    [self showPage:2];
+}
 @end
 
 static UIViewController *MakeNavigation(Screen *settings) {
@@ -1243,25 +1251,23 @@ static UIViewController *MakeNavigation(Screen *settings) {
     root.tabBar.tintColor = UIColor.whiteColor;
     root.view.tintColor = UIColor.whiteColor;
     if (AccountConnected()) {
-        UINavigationController *library = pages[2];
-        Browse *browse = (Browse *)library.viewControllers.firstObject;
-        __weak BrowseTabs *weakRoot = root;
-        browse.finishStartupProfile = ^{ [weakRoot showPage:0]; };
-        [root showPage:2];
+        [root showStartupProfilePicker];
     } else if (![NSUserDefaults.standardUserDefaults boolForKey:SetupSeenKey] &&
                !settings.addons.count && !settings.localPlugins.count) {
         UINavigationController *navigation = pages[3];
         Screen *setup = [settings setupScreen];
         __weak BrowseTabs *weakRoot = root;
         __weak UINavigationController *weakNavigation = navigation;
+        __weak Screen *weakSettings = settings;
         setup.finishSetup = ^{
+            [NSUserDefaults.standardUserDefaults setBool:YES forKey:SetupSeenKey];
             [weakNavigation popToRootViewControllerAnimated:NO];
-            [weakRoot showPage:0];
+            if (AccountConnected() && !weakSettings.cloudProfile) [weakRoot showStartupProfilePicker];
+            else [weakRoot showPage:0];
         };
         [setup reloadSetup];
         [navigation pushViewController:setup animated:NO];
         [root showPage:3];
-        [NSUserDefaults.standardUserDefaults setBool:YES forKey:SetupSeenKey];
     }
     return root;
 }
