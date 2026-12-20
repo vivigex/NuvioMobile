@@ -152,6 +152,7 @@ static NSArray *Titles(id entries, NSString *type) {
 @property BOOL attemptedRememberedProfile;
 @property (copy) void (^finishStartupProfile)(void);
 @property BOOL loadingCloudProfile;
+@property (copy) NSString *cloudAddonIssue;
 @property (copy) NSString *traktResumeRequest;
 @property (copy) NSString *searchStorageScope;
 @property (strong) UIView *resumeStatus;
@@ -362,6 +363,7 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)loadProfile:(NSDictionary *)profile generation:(NSUInteger)generation {
     self.loadingCloudProfile = YES;
+    self.cloudAddonIssue = nil;
     self.settings.cloudProgress = nil;
     self.settings.cloudProgressRequest = nil;
     self.settings.cloudAddons = nil;
@@ -384,7 +386,11 @@ static NSArray *Titles(id entries, NSString *type) {
     else [defaults removeObjectForKey:@"NuvioRememberedProfile"];
     [self clearResults];
     [self message:@"Chargement du profil…"];
-    [self readCloudAddons:profile generation:generation];
+    NSString *selection = self.settings.cloudSelection;
+    [self readLibrary:profile offset:0 items:[NSMutableArray array]
+        generation:generation revision:self.settings.cloudLibraryRevision];
+    [self readCloudAddons:profile selection:selection];
+    [self readCloudPlugins:profile selection:selection];
     [self completeStartupProfile];
 }
 - (void)refreshCloudLibrary {
@@ -440,6 +446,7 @@ static NSArray *Titles(id entries, NSString *type) {
 }
 - (void)displayCloudLibrary {
     [self clearResults];
+    if (self.settings.cloudProfile && self.cloudAddonIssue.length) [self message:self.cloudAddonIssue];
     if (ReadTraktSession()) {
         UIButton *trakt = [UIButton buttonWithType:UIButtonTypeSystem];
         [trakt setTitle:@"Liste de suivi Trakt" forState:UIControlStateNormal];
@@ -650,15 +657,15 @@ static NSArray *Titles(id entries, NSString *type) {
         [NSNotificationCenter.defaultCenter postNotificationName:CloudProgressDidUpdate object:settings];
     });
 }
-- (void)readCloudAddons:(NSDictionary *)profile generation:(NSUInteger)generation {
+- (void)readCloudAddons:(NSDictionary *)profile selection:(NSString *)selection {
     NSNumber *profileID = [profile[@"uses_primary_addons"] isEqual:@YES] ? @1 : profile[@"profile_index"];
     NSString *path = [NSString stringWithFormat:@"/rest/v1/addons?profile_id=eq.%ld&order=sort_order.asc&select=url,enabled",
         (long)profileID.integerValue];
     SignedAccountRequest(path, nil, ^(id result) {
-        if (generation != self.generation || !AccountConnected()) return;
+        if (![selection isEqual:self.settings.cloudSelection] || !AccountConnected()) return;
         if (![result isKindOfClass:NSArray.class]) {
-            [self message:@"Extensions Cloud indisponibles."];
-            [self readCloudPlugins:profile generation:generation];
+            self.cloudAddonIssue = @"Extensions Cloud indisponibles.";
+            [self message:self.cloudAddonIssue];
             return;
         }
         NSMutableOrderedSet<NSURL *> *urls = [NSMutableOrderedSet orderedSet];
@@ -678,24 +685,25 @@ static NSArray *Titles(id entries, NSString *type) {
             });
         }
         dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-            if (generation != self.generation || !AccountConnected()) return;
+            if (![selection isEqual:self.settings.cloudSelection] || !AccountConnected()) return;
             NSMutableArray *addons = [NSMutableArray array];
             for (NSURL *url in urls) if (loaded[url]) [addons addObject:loaded[url]];
             self.settings.cloudAddons = addons;
             [self.settings reloadHome];
             [NSNotificationCenter.defaultCenter postNotificationName:CloudBrowseDidUpdate object:self.settings];
-            if (addons.count) [self message:[NSString stringWithFormat:@"%lu extension(s) Cloud disponible(s).", (unsigned long)addons.count]];
-            if (urls.count != addons.count) [self message:@"Certaines extensions Cloud sont injoignables."];
-            [self readCloudPlugins:profile generation:generation];
+            if (urls.count != addons.count) {
+                self.cloudAddonIssue = @"Certaines extensions Cloud sont injoignables.";
+                [self message:self.cloudAddonIssue];
+            }
         });
     });
 }
-- (void)readCloudPlugins:(NSDictionary *)profile generation:(NSUInteger)generation {
+- (void)readCloudPlugins:(NSDictionary *)profile selection:(NSString *)selection {
     NSNumber *profileID = [profile[@"uses_primary_plugins"] isEqual:@YES] ? @1 : profile[@"profile_index"];
     NSString *path = [NSString stringWithFormat:@"/rest/v1/plugins?profile_id=eq.%ld&order=sort_order.asc&select=url,name,enabled",
         (long)profileID.integerValue];
     SignedAccountRequest(path, nil, ^(id result) {
-        if (generation != self.generation || !AccountConnected()) return;
+        if (![selection isEqual:self.settings.cloudSelection] || !AccountConnected()) return;
         NSMutableArray *plugins = [NSMutableArray array];
         for (id row in List(result)) {
             if (![row isKindOfClass:NSDictionary.class] || [row[@"enabled"] isEqual:@NO]) continue;
@@ -707,7 +715,6 @@ static NSArray *Titles(id entries, NSString *type) {
         }
         self.settings.cloudPlugins = plugins;
         [self.settings reloadHome];
-        [self readLibrary:profile offset:0 items:[NSMutableArray array] generation:generation revision:self.settings.cloudLibraryRevision];
     });
 }
 - (void)readTraktResume {

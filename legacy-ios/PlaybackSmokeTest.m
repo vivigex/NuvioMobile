@@ -99,7 +99,42 @@ static void WriteResult(NSString *result) {
 }
 @end
 
+@interface CloudLoadSmokeBrowse : Browse
+@property (strong) NSNumber *requestedLibrary;
+@property (copy) NSString *addonSelection;
+@property (copy) NSString *pluginSelection;
+@end
+
+@implementation CloudLoadSmokeBrowse
+- (void)readLibrary:(NSDictionary *)profile offset:(NSUInteger)offset items:(NSMutableArray *)items
+    generation:(NSUInteger)generation revision:(NSUInteger)revision {
+    self.requestedLibrary = profile[@"profile_index"];
+}
+- (void)readCloudAddons:(NSDictionary *)profile selection:(NSString *)selection {
+    self.addonSelection = selection;
+}
+- (void)readCloudPlugins:(NSDictionary *)profile selection:(NSString *)selection {
+    self.pluginSelection = selection;
+}
+@end
+
 @implementation PlaybackSmokeTest
+- (void)runCloudLoad {
+    self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+    CloudLoadSmokeBrowse *browse = [CloudLoadSmokeBrowse new];
+    browse.settings = self.sourceSettings;
+    browse.page = 2;
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController = [[UINavigationController alloc] initWithRootViewController:browse];
+    [self.window makeKeyAndVisible];
+    [browse loadProfile:@{@"profile_index":@3, @"pin_enabled":@YES} generation:browse.generation];
+    NSString *selection = self.sourceSettings.cloudSelection;
+    BOOL requestsStarted = [browse.requestedLibrary isEqual:@3] && [browse.addonSelection isEqual:selection] &&
+        [browse.pluginSelection isEqual:selection];
+    WriteResult(requestsStarted ? @"PASS cloud-load starts library, addons and plugins without waiting for any response" :
+        @"FAIL cloud-load did not start all profile requests independently");
+}
+
 - (void)runRecommendations {
     [NSUserDefaults.standardUserDefaults setObject:@"fr" forKey:PreferredSourceLanguageKey];
     self.sourceSettings = [[Screen alloc] initWithStyle:UITableViewStylePlain];
@@ -196,6 +231,10 @@ static void WriteResult(NSString *result) {
     NSString *mode = NSProcessInfo.processInfo.arguments.lastObject;
     if ([mode isEqualToString:@"startup-profile"]) {
         [self runStartupProfile];
+        return YES;
+    }
+    if ([mode isEqualToString:@"cloud-load"]) {
+        [self runCloudLoad];
         return YES;
     }
     if ([mode isEqualToString:@"recommended-sources"]) {
