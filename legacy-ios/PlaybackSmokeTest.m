@@ -103,6 +103,9 @@ static void WriteResult(NSString *result) {
 @property (strong) NSNumber *requestedLibrary;
 @property (copy) NSString *addonSelection;
 @property (copy) NSString *pluginSelection;
+@property (copy) void (^addonsFinished)(NSString *);
+@property (copy) void (^pluginsFinished)(NSString *);
+@property NSUInteger addonReads;
 @end
 
 @implementation CloudLoadSmokeBrowse
@@ -110,11 +113,14 @@ static void WriteResult(NSString *result) {
     generation:(NSUInteger)generation revision:(NSUInteger)revision {
     self.requestedLibrary = profile[@"profile_index"];
 }
-- (void)readCloudAddons:(NSDictionary *)profile selection:(NSString *)selection {
+- (void)readCloudAddons:(NSDictionary *)profile selection:(NSString *)selection done:(void (^)(NSString *))done {
     self.addonSelection = selection;
+    self.addonsFinished = done;
+    self.addonReads++;
 }
-- (void)readCloudPlugins:(NSDictionary *)profile selection:(NSString *)selection {
+- (void)readCloudPlugins:(NSDictionary *)profile selection:(NSString *)selection done:(void (^)(NSString *))done {
     self.pluginSelection = selection;
+    self.pluginsFinished = done;
 }
 @end
 
@@ -131,8 +137,34 @@ static void WriteResult(NSString *result) {
     NSString *selection = self.sourceSettings.cloudSelection;
     BOOL requestsStarted = [browse.requestedLibrary isEqual:@3] && [browse.addonSelection isEqual:selection] &&
         [browse.pluginSelection isEqual:selection];
-    WriteResult(requestsStarted ? @"PASS cloud-load starts library, addons and plugins without waiting for any response" :
-        @"FAIL cloud-load did not start all profile requests independently");
+    if (!requestsStarted) {
+        WriteResult(@"FAIL cloud-load did not start all profile requests independently");
+        return;
+    }
+    self.sourceSettings.refreshCloudSources();
+    BOOL skippedDuplicate = browse.addonReads == 1;
+    browse.addonsFinished(@"Test réseau indisponible.");
+    browse.pluginsFinished(nil);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Screen *sources = [[Screen alloc] initWithStyle:UITableViewStylePlain];
+        sources.mode = @"sourcesSettings";
+        sources.settings = self.sourceSettings;
+        sources.cloudSelection = selection;
+        [sources reloadSourcesSettings];
+        NSDictionary *row = sources.rows.firstObject;
+        if (!skippedDuplicate || ![row[@"action"] isEqual:@"refreshCloudSources"] ||
+            ![row[@"detail"] isEqual:@"Test réseau indisponible."]) {
+            WriteResult(@"FAIL cloud-load source refresh action or status unavailable after failure");
+            return;
+        }
+        [sources tableView:sources.tableView didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
+        BOOL refreshed = self.sourceSettings.cloudSourcesRefreshing && browse.addonReads == 2 &&
+            [browse.addonSelection isEqual:selection] && [browse.pluginSelection isEqual:selection];
+        browse.addonsFinished(nil);
+        browse.pluginsFinished(nil);
+        WriteResult(refreshed ? @"PASS cloud-load starts each profile request independently and retries sources from settings" :
+            @"FAIL cloud-load settings action did not refresh sources for the current profile");
+    });
 }
 
 - (void)runRecommendations {

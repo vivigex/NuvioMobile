@@ -104,6 +104,8 @@ static NSString *const ResumeProviderKey = @"NuvioResumeProvider";
 static NSString *const ResumeProviderDidChange = @"NuvioResumeProviderDidChange";
 static NSString *const CloudLibraryDidUpdate = @"NuvioCloudLibraryDidUpdate";
 static NSString *const CloudWatchedDidUpdate = @"NuvioCloudWatchedDidUpdate";
+static NSString *const CloudBrowseDidUpdate = @"NuvioCloudBrowseDidUpdate";
+static NSString *const CloudSourcesDidUpdate = @"NuvioCloudSourcesDidUpdate";
 static NSString *const WatchedTitlesKey = @"NuvioManuallyWatchedTitles";
 static NSString *const LocalPluginsKey = @"NuvioLegacyPluginRepositories";
 static NSString *const DisabledAddonsKey = @"NuvioLegacyDisabledAddonURLs";
@@ -268,6 +270,9 @@ static NSDictionary *AddonFromManifest(NSURL *url, NSDictionary *manifest) {
 @property (copy) NSArray<NSDictionary *> *addons;
 @property (copy) NSArray<NSDictionary *> *cloudAddons;
 @property (copy) NSArray<NSDictionary *> *cloudPlugins;
+@property (copy) void (^refreshCloudSources)(void);
+@property (copy) NSString *cloudSourcesStatus;
+@property BOOL cloudSourcesRefreshing;
 @property (copy) NSArray<NSDictionary *> *localPlugins;
 @property (strong) NSMutableSet<NSString *> *disabledAddonURLs;
 @property (strong) NSMutableSet<NSString *> *enabledPluginURLs;
@@ -803,6 +808,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudWatchedChanged:)
             name:CloudWatchedDidUpdate object:self.settings];
     }
+    if ([self.mode isEqual:@"sourcesSettings"] && self.settings) {
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cloudSourcesChanged:)
+            name:CloudSourcesDidUpdate object:self.settings];
+    }
     self.tableView.backgroundColor = UIColor.blackColor;
     self.tableView.separatorColor = [UIColor colorWithWhite:0.19 alpha:1];
     self.tableView.tableFooterView = [UIView new];
@@ -816,6 +825,7 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     if ([self.mode isEqual:@"setup"]) [self reloadSetup];
+    else if ([self.mode isEqual:@"sourcesSettings"]) [self reloadSourcesSettings];
     else if ([self.mode isEqual:@"recommendedSources"]) {
         NSArray *repositories = [self recommendationRepositories];
         if ((repositories.count || self.scannedRepositories.count) &&
@@ -828,6 +838,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 }
 - (void)cloudWatchedChanged:(NSNotification *)notification {
     [self updateCloudWatchedButton];
+}
+- (void)cloudSourcesChanged:(NSNotification *)notification {
+    [self reloadSourcesSettings];
 }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)index {
     NSDictionary *row = index.row < self.rows.count ? self.rows[index.row] : nil;
@@ -994,11 +1007,20 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 
 - (void)reloadSourcesSettings {
     Screen *settings = self.settings;
+    if (!SameSourceSession(self, settings)) {
+        [self updateRows:@[] status:@"Le profil a changé. Rouvre cet écran pour voir ses sources."];
+        return;
+    }
     NSMutableArray *rows = [NSMutableArray arrayWithArray:@[
         @{@"name":@"Sources recommandées", @"detail":@"Trouver les dépôts dans ta langue", @"action":@"recommendedSources"},
         @{@"name":@"Ajouter une extension", @"detail":@"Adresse du manifeste Stremio", @"action":@"addAddon"},
         @{@"name":@"Ajouter un dépôt de plugins", @"detail":@"Adresse du manifeste Nuvio", @"action":@"addPlugin"}
     ]];
+    if (settings.refreshCloudSources) {
+        NSString *status = settings.cloudSourcesStatus ?: @"Retrouve les sources modifiées sur un autre appareil.";
+        [rows insertObject:settings.cloudSourcesRefreshing ? @{@"name":@"Actualisation des sources Cloud…"} :
+            @{@"name":@"Actualiser les sources Nuvio Cloud", @"detail":status, @"action":@"refreshCloudSources"} atIndex:0];
+    }
     NSArray *localAddons = [settings.addons valueForKey:@"url"];
     for (NSDictionary *addon in [settings allAddons]) {
         NSString *url = addon[@"url"];
@@ -1021,10 +1043,10 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
 }
 
 - (void)showSourcesSettings {
-    Screen *screen = [self openScreen:@"Extensions et plugins" mode:@"sourcesSettings"];
+    Screen *screen = [self makeScreen:@"Extensions et plugins" mode:@"sourcesSettings"];
     screen.settings = self.settings ?: self;
     screen.cloudSelection = screen.settings.cloudSelection;
-    [screen reloadSourcesSettings];
+    [self.navigationController pushViewController:screen animated:YES];
 }
 
 - (void)reloadSetup {
@@ -1198,6 +1220,9 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
             [NSUserDefaults.standardUserDefaults removeObjectForKey:AccountLinkKey];
             settings.cloudAddons = nil;
             settings.cloudPlugins = nil;
+            settings.refreshCloudSources = nil;
+            settings.cloudSourcesStatus = nil;
+            settings.cloudSourcesRefreshing = NO;
             NSMutableDictionary *permissions = ReadPluginPermissions();
             for (NSString *scope in permissions.allKeys) {
                 if ([scope hasPrefix:@"profile:"]) [permissions removeObjectForKey:scope];
@@ -2052,6 +2077,8 @@ static BOOL SameSourceSession(Screen *screen, Screen *settings) {
         [self chooseResumeProvider];
     } else if ([action isEqualToString:@"cloudProviders"]) {
         [self showSourcesSettings];
+    } else if ([action isEqualToString:@"refreshCloudSources"]) {
+        if (SameSourceSession(self, self.settings) && self.settings.refreshCloudSources) self.settings.refreshCloudSources();
     } else if ([action isEqualToString:@"recommendedSources"]) {
         [self showRecommendedSources];
     } else if ([action isEqualToString:@"scanSourceLanguages"]) {
